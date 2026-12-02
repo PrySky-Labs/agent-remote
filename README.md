@@ -115,5 +115,6 @@ Exposes 5 tools: `agent_remote_status`, `agent_remote_pair`, `agent_remote_appro
 ## Security & Links
 
 * **True End-to-End Encryption (`AES-256-GCM`):** Every agent report, push preview, and reply is authenticated and encrypted end-to-end. Anything failing GCM tag verification is rejected (`fail-closed`).
+* **MCP Directory & Inspector:** Browse tools and inspect the server schema on [Glama MCP Directory](https://glama.ai/mcp/servers/PrySky-Labs/agent-remote) *(including online testing via [MCP Inspector](https://glama.ai/mcp/inspector))*.
 * **Pricing & Legal:** [Pricing (`$0` Launch Promo + Free Forever)](https://remote.prysky.com/pricing) · [Privacy Policy](https://remote.prysky.com/privacy) · [Terms](https://remote.prysky.com/terms) · [Refund Policy](https://remote.prysky.com/refunds)
 * **Built by [PrySky Labs](https://prysky.com)** — MIT License. Independent developer tool; not affiliated with Google, Anthropic, Cursor, OpenAI, or Microsoft.
