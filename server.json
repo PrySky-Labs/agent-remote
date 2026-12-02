@@ -12,7 +12,6 @@
   "packages": [
     {
       "registryType": "mcpb",
-      "registryBaseUrl": "https://github.com",
       "identifier": "https://github.com/PrySky-Labs/agent-remote/releases/download/v2.0.9/agent-remote.mcpb",
       "version": "2.0.9",
       "fileSha256": "0480aecfa5a97441c7772e382c87338f7a6f9269469047fcfc309e222b1ef785",
