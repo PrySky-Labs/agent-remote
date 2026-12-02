@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "agent-remote": {
+      "command": "agy-node",
+      "args": [
+        "mcp/server.js"
+      ]
+    }
+  }
+}

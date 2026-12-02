@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" fill="none">
+  <defs>
+    <linearGradient id="agGoldB" x1="92" y1="24" x2="36" y2="104" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ECD39C"/>
+      <stop offset="100%" stop-color="#C89B3C"/>
+    </linearGradient>
+    <linearGradient id="agCyan" x1="36" y1="30" x2="92" y2="98" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#34D399"/>
+    </linearGradient>
+  </defs>
+  <!-- 10% empty margin baked in (12..116 on 128x128 canvas) -->
+  <rect x="12" y="12" width="104" height="104" rx="24" fill="#141926" stroke="url(#agGoldB)" stroke-width="3"/>
+  <!-- Smartphone body -->
+  <rect x="38" y="28" width="38" height="68" rx="8" fill="#1B2336" stroke="#E2E8F0" stroke-width="3"/>
+  <circle cx="57" cy="87" r="2.5" fill="#D4A853"/>
+  <!-- Encrypted signal waves (right) -->
+  <path d="M84 49a16 16 0 0 1 0 22" stroke="url(#agCyan)" stroke-width="3.5" stroke-linecap="round"/>
+  <path d="M92 42a26 26 0 0 1 0 36" stroke="url(#agGoldB)" stroke-width="3.5" stroke-linecap="round"/>
+  <!-- Voice & E2EE shield mark inside screen -->
+  <rect x="52" y="43" width="10" height="18" rx="5" stroke="#34D399" stroke-width="2.8"/>
+  <path d="M48 56a9 9 0 0 0 18 0" stroke="#34D399" stroke-width="2.6" stroke-linecap="round"/>
+  <line x1="57" y1="65" x2="57" y2="71" stroke="#34D399" stroke-width="2.6" stroke-linecap="round"/>
+</svg>

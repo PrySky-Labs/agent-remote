@@ -1,0 +1,18 @@
+{
+  "name": "agent-remote",
+  "displayName": "Agent Remote",
+  "version": "2.0.9",
+  "description": "Zero-knowledge E2EE mobile remote control, lock-screen sound alerts, and hands-free voice replies for AI agents via 15s camera QR.",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "PrySky Labs",
+    "url": "https://prysky.com"
+  },
+  "homepage": "https://remote.prysky.com",
+  "repository": "https://github.com/PrySky-Labs/agent-remote",
+  "suggestedPrompts": [
+    "Pair my phone with Agent Remote via QR code",
+    "Switch Agent Remote to Phone Mode before I lock my screen",
+    "Check my Agent Remote pairing status and connected phones"
+  ]
+}

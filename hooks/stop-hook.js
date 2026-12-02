@@ -1,0 +1,1066 @@
+'use strict';
+const fs = require('fs');
+const path = require('path');
+const os = require('os');
+const http = require('http');
+const https = require('https');
+const crypto = require('crypto');
+const { spawn } = require('child_process');
+const e2ee = require('./e2ee');
+
+const DEFAULT_RELAY_URL = 'https://remote.prysky.com';
+const PC_IDLE_STANDBY_MS = 20000;
+const PC_START_ACTIVE_MAX_IDLE_MS = 5000;
+const REMOTE_GUARD_WINDOW_MS = 15000;
+const AUTO_RETURN_DISABLE_TTL_MS = 12 * 3600 * 1000;
+
+function getConfigDir() {
+  if (process.env.ART_CONFIG_DIR) return process.env.ART_CONFIG_DIR;
+  const existingIdeDir = path.join(os.homedir(), '.agent-remote-telegram');
+  if (fs.existsSync(path.join(existingIdeDir, 'config.json'))) return existingIdeDir;
+  return path.join(os.homedir(), '.agent-remote');
+}
+
+function loadConfig() {
+  try {
+    const cfgFile = path.join(getConfigDir(), 'config.json');
+    if (fs.existsSync(cfgFile)) {
+      return JSON.parse(fs.readFileSync(cfgFile, 'utf8'));
+    }
+  } catch (_) {}
+  return null;
+}
+
+function nextOutSeq() {
+  const dir = getConfigDir();
+  fs.mkdirSync(dir, { recursive: true });
+  const seqFile = path.join(dir, 'seq-out.json');
+  let cur = 0;
+  try {
+    if (fs.existsSync(seqFile)) {
+      const parsed = JSON.parse(fs.readFileSync(seqFile, 'utf8'));
+      cur = Number(parsed && parsed.seq) || 0;
+    }
+  } catch (_) {}
+  const next = cur + 1;
+  try {
+    const tmp = `${seqFile}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify({ seq: next }), { encoding: 'utf8', mode: 0o600 });
+    fs.renameSync(tmp, seqFile);
+  } catch (_) {}
+  return next;
+}
+
+function loadReplayGuard() {
+  const f = path.join(getConfigDir(), 'replay-in.json');
+  let init = {};
+  if (fs.existsSync(f)) {
+    const raw = fs.readFileSync(f, 'utf8').trim();
+    if (raw) {
+      init = JSON.parse(raw);
+      if (!init || typeof init !== 'object' || Array.isArray(init)) {
+        throw new Error('Malformed replay guard state');
+      }
+    }
+  }
+  return e2ee.createReplayGuard(init);
+}
+
+function saveReplayGuard(guard) {
+  const dir = getConfigDir();
+  fs.mkdirSync(dir, { recursive: true });
+  const f = path.join(dir, 'replay-in.json');
+  const tmp = `${f}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(guard.toJSON()), { encoding: 'utf8', mode: 0o600 });
+  fs.renameSync(tmp, f);
+}
+
+function isAutoReturnEnabled(cfg, now = Date.now()) {
+  if (!cfg || cfg.autoReturnAtDesk !== false) return true;
+  const disabledAt = Number(cfg.autoReturnDisabledAt || 0);
+  const cfgFile = path.join(getConfigDir(), 'config.json');
+  if (!disabledAt) {
+    try {
+      const next = Object.assign({}, cfg, { autoReturnDisabledAt: now });
+      const tmp = `${cfgFile}.${process.pid}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(next, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 });
+      fs.renameSync(tmp, cfgFile);
+    } catch (_) {}
+    return false;
+  }
+  if ((now - disabledAt) >= AUTO_RETURN_DISABLE_TTL_MS) {
+    try {
+      const next = Object.assign({}, cfg, { autoReturnAtDesk: true, autoReturnDisabledAt: 0 });
+      const tmp = `${cfgFile}.${process.pid}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(next, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 });
+      fs.renameSync(tmp, cfgFile);
+    } catch (_) {}
+    return true;
+  }
+  return false;
+}
+
+function resolveTrustedRelayUrl(rawUrl) {
+  const clean = String(rawUrl || '').trim().replace(/\/+$/, '');
+  if (!clean || clean === DEFAULT_RELAY_URL) return DEFAULT_RELAY_URL;
+  if (/^http:\/\/(?:127\.0\.0\.1|localhost):\d{2,5}$/.test(clean)) return clean;
+  return null;
+}
+
+function recordRemoteContinuation(conversationId) {
+  try {
+    const dir = getConfigDir();
+    fs.mkdirSync(dir, { recursive: true });
+    const f = path.join(dir, 'last-remote.json');
+    fs.writeFileSync(f, JSON.stringify({ ts: Date.now(), conversationId: String(conversationId || '') }), 'utf8');
+  } catch (_) {}
+}
+
+function isRecentRemoteContinuation(now = Date.now()) {
+  try {
+    const f = path.join(getConfigDir(), 'last-remote.json');
+    if (!fs.existsSync(f)) return false;
+    const parsed = JSON.parse(fs.readFileSync(f, 'utf8'));
+    if (parsed && typeof parsed.ts === 'number') {
+      const age = now - parsed.ts;
+      return age >= 0 && age < REMOTE_GUARD_WINDOW_MS;
+    }
+  } catch (_) {}
+  return false;
+}
+
+function readStdin() {
+  return new Promise(resolve => {
+    let data = '';
+    process.stdin.setEncoding('utf8');
+    process.stdin.on('data', chunk => { data += chunk; });
+    process.stdin.on('end', () => {
+      try { resolve(data ? JSON.parse(data) : {}); } catch (_) { resolve({}); }
+    });
+    process.stdin.on('error', () => resolve({}));
+    setTimeout(() => resolve({}), 800);
+  });
+}
+
+function cleanMarkdownForPhone(md) {
+  return String(md || '')
+    .replace(/\[([^\]]+)\]\(file:\/\/\/[^)]+\)/g, '$1')
+    .replace(/\[([^\]]+)\]\(conversation:\/\/[^)]+\)/g, '$1')
+    .replace(/\[([^\]]+)\]\(customization:\/\/[^)]+\)/g, '$1')
+    .replace(/\r\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+function inspectTranscript(transcriptPath, platform) {
+  const out = { isSubagent: false, summary: '', stepDurationSec: 0 };
+  try {
+    if (!transcriptPath || !fs.existsSync(transcriptPath)) return out;
+    const stat = fs.statSync(transcriptPath);
+    if (stat.size === 0) return out;
+
+    if (platform === 'antigravity') {
+      const headSize = Math.min(stat.size, 24576);
+      const fdHead = fs.openSync(transcriptPath, 'r');
+      const headBuf = Buffer.alloc(headSize);
+      fs.readSync(fdHead, headBuf, 0, headSize, 0);
+      fs.closeSync(fdHead);
+      const headStr = headBuf.toString('utf8');
+      if (!headStr.includes('"USER_EXPLICIT"') && !headStr.includes('"USER_INPUT"')) {
+        out.isSubagent = true;
+        return out;
+      }
+    }
+
+    const readSize = Math.min(stat.size, 163840);
+    const fd = fs.openSync(transcriptPath, 'r');
+    const buf = Buffer.alloc(readSize);
+    fs.readSync(fd, buf, 0, readSize, stat.size - readSize);
+    fs.closeSync(fd);
+
+    const lines = buf.toString('utf8').split(/\r?\n/).filter(Boolean);
+    let lastUserTs = 0;
+
+    for (let i = lines.length - 1; i >= 0; i--) {
+      try {
+        const obj = JSON.parse(lines[i]);
+        if (!out.summary) {
+          if ((obj.type === 'PLANNER_RESPONSE' || obj.source === 'MODEL') && typeof obj.content === 'string' && obj.content.trim()) {
+            out.summary = cleanMarkdownForPhone(obj.content);
+          } else if (obj.message && obj.message.role === 'assistant') {
+            const c = obj.message.content;
+            if (typeof c === 'string' && c.trim()) out.summary = cleanMarkdownForPhone(c);
+            else if (Array.isArray(c)) {
+              const txt = c.filter(p => p && p.type === 'text' && p.text).map(p => p.text).join('\n').trim();
+              if (txt) out.summary = cleanMarkdownForPhone(txt);
+            }
+          }
+        }
+        if (!lastUserTs && (obj.type === 'USER_INPUT' || obj.source === 'USER_EXPLICIT' || (obj.message && obj.message.role === 'user'))) {
+          const parsedTs = Date.parse(obj.created_at || obj.timestamp || '');
+          if (!isNaN(parsedTs) && parsedTs > 0) lastUserTs = parsedTs;
+        }
+        if (out.summary && lastUserTs) break;
+      } catch (_) {}
+    }
+
+    if (lastUserTs > 0) {
+      out.stepDurationSec = Math.max(0, Math.round((Date.now() - lastUserTs) / 1000));
+    }
+  } catch (_) {}
+  return out;
+}
+
+function detectPlatform(input) {
+  if (!input || typeof input !== 'object') return 'antigravity';
+  if (input.hook_event_name === 'AfterAgent' || typeof input.prompt_response === 'string') return 'gemini-cli';
+  if (typeof input.turn_id === 'string' || ('last_assistant_message' in input && typeof input.model === 'string')) return 'codex';
+  if (typeof input.hook_event_name === 'string') return 'claude';
+  if (Array.isArray(input.workspace_roots) || typeof input.loop_count === 'number') return 'cursor';
+  return 'antigravity';
+}
+
+function detectStartPlatform(input) {
+  if (!input || typeof input !== 'object') return 'antigravity';
+  if (input.hook_event_name === 'BeforeAgent') return 'gemini-cli';
+  if (input.hook_event_name === 'beforeSubmitPrompt' || Array.isArray(input.workspace_roots)) return 'cursor';
+  if (input.hook_event_name === 'UserPromptSubmit') return 'claude';
+  return 'antigravity';
+}
+
+function writeStartOutput(platform) {
+  if (platform === 'gemini-cli') {
+    process.stdout.write('{"decision":"allow"}\n');
+  } else if (platform === 'cursor' || platform === 'claude' || platform === 'codex') {
+    process.stdout.write('{"continue":true}\n');
+  } else {
+    process.stdout.write('{}\n');
+  }
+}
+
+function extractTopic(input, fallbackSummary) {
+  let raw = String((input && (input.lastUserInput || input.prompt)) || '').trim();
+  if (raw.startsWith('User replied remotely')) {
+    const m = raw.match(/"([\s\S]+?)"\s*\n\nFollow this instruction/);
+    raw = m ? m[1] : '';
+  }
+  if (!raw) raw = String(fallbackSummary || '').trim();
+  const clean = raw.replace(/\s+/g, ' ').trim();
+  return [...clean].slice(0, 40).join('');
+}
+
+function writeStopOutput(platform, decision, replyText) {
+  if (decision !== 'continue' || !replyText) {
+    process.stdout.write(platform === 'gemini-cli' ? '{"decision":"allow"}\n' : '{}\n');
+    return;
+  }
+  const formattedReason =
+    `User replied remotely via AI Agent Remote:\n\n"${replyText}"\n\nFollow this instruction while adhering to all project rules.`;
+
+  if (platform === 'gemini-cli') {
+    process.stdout.write(JSON.stringify({ decision: 'deny', reason: formattedReason }) + '\n');
+  } else if (platform === 'claude' || platform === 'codex') {
+    process.stdout.write(JSON.stringify({ decision: 'block', reason: formattedReason }) + '\n');
+  } else if (platform === 'cursor') {
+    process.stdout.write(JSON.stringify({ followup_message: formattedReason }) + '\n');
+  } else {
+    process.stdout.write(JSON.stringify({ decision: 'continue', reason: formattedReason }) + '\n');
+  }
+}
+
+function buildWinIdlePsEncoded(loopIntervalMs) {
+  const lines = [
+    'Add-Type @"',
+    'using System;',
+    'using System.Runtime.InteropServices;',
+    'public static class AgIdle {',
+    '  [StructLayout(LayoutKind.Sequential)] struct LASTINPUTINFO { public uint cbSize; public uint dwTime; }',
+    '  [DllImport("user32.dll")] static extern bool GetLastInputInfo(ref LASTINPUTINFO plii);',
+    '  [DllImport("user32.dll", SetLastError=true)] static extern IntPtr OpenInputDesktop(uint f, bool inh, uint acc);',
+    '  [DllImport("user32.dll", SetLastError=true)] static extern bool SwitchDesktop(IntPtr h);',
+    '  [DllImport("user32.dll", SetLastError=true)] static extern bool CloseDesktop(IntPtr h);',
+    '  public static uint Ms() { LASTINPUTINFO l = new LASTINPUTINFO(); l.cbSize = (uint)Marshal.SizeOf(l); if (!GetLastInputInfo(ref l)) return 0; return unchecked((uint)Environment.TickCount - l.dwTime); }',
+    '  public static int Locked() { IntPtr h = OpenInputDesktop(0, false, 0x0100); if (h == IntPtr.Zero) return 1; bool ok = SwitchDesktop(h); CloseDesktop(h); return ok ? 0 : 1; }',
+    '}',
+    '"@'
+  ];
+  if (loopIntervalMs > 0) {
+    lines.push(
+      `$parentPid = ${process.pid}`,
+      'while ($true) {',
+      '  if (-not (Get-Process -Id $parentPid -ErrorAction SilentlyContinue)) { exit }',
+      '  [Console]::Out.WriteLine(([AgIdle]::Ms()).ToString() + "|" + ([AgIdle]::Locked()).ToString())',
+      `  Start-Sleep -Milliseconds ${loopIntervalMs}`,
+      '}'
+    );
+  } else {
+    lines.push('[Console]::Out.WriteLine(([AgIdle]::Ms()).ToString() + "|" + ([AgIdle]::Locked()).ToString())');
+  }
+  return Buffer.from(lines.join('\n'), 'utf16le').toString('base64');
+}
+
+function sampleDesktopIdleOnce(timeoutMs = 1400) {
+  if (process.env.ART_MOCK_IDLE_JSON) {
+    try {
+      const m = JSON.parse(process.env.ART_MOCK_IDLE_JSON);
+      return Promise.resolve({
+        supported: Boolean(m.supported !== false),
+        idleMs: Number(m.idleMs || 0),
+        locked: Boolean(m.locked)
+      });
+    } catch (_) {}
+  }
+
+  return new Promise(resolve => {
+    let done = false;
+    let child = null;
+    const finish = val => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      if (child && !child.killed) {
+        try { child.kill(); } catch (_) {}
+      }
+      resolve(val);
+    };
+    const timer = setTimeout(() => finish({ supported: false, idleMs: 0, locked: false }), timeoutMs);
+
+    if (process.platform === 'win32') {
+      try {
+        const enc = buildWinIdlePsEncoded(0);
+        child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', enc], {
+          stdio: ['ignore', 'pipe', 'ignore'],
+          windowsHide: true
+        });
+        let out = '';
+        child.stdout.setEncoding('utf8');
+        child.stdout.on('data', d => { out += d; });
+        child.on('close', () => {
+          const line = out.trim().split(/\r?\n/)[0] || '';
+          const [idleStr, lockStr] = line.split('|');
+          const v = Number(idleStr);
+          if (!line || isNaN(v)) return finish({ supported: false, idleMs: 0, locked: false });
+          finish({ supported: true, idleMs: v, locked: lockStr === '1' });
+        });
+        child.on('error', () => finish({ supported: false, idleMs: 0, locked: false }));
+      } catch (_) {
+        finish({ supported: false, idleMs: 0, locked: false });
+      }
+    } else if (process.platform === 'darwin') {
+      try {
+        child = spawn('ioreg', ['-c', 'IOHIDSystem', '-d', '4'], { stdio: ['ignore', 'pipe', 'ignore'] });
+        let out = '';
+        child.stdout.setEncoding('utf8');
+        child.stdout.on('data', d => { out += d; });
+        child.on('close', () => {
+          const m = out.match(/"HIDIdleTime"\s*=\s*(\d+)/);
+          if (!m) return finish({ supported: false, idleMs: 0, locked: false });
+          finish({ supported: true, idleMs: Math.floor(Number(m[1]) / 1000000), locked: false });
+        });
+        child.on('error', () => finish({ supported: false, idleMs: 0, locked: false }));
+      } catch (_) {
+        finish({ supported: false, idleMs: 0, locked: false });
+      }
+    } else if (process.platform === 'linux') {
+      sampleLinuxIdleMs(finish);
+    } else {
+      finish({ supported: false, idleMs: 0, locked: false });
+    }
+  });
+}
+
+function sampleLinuxIdleMs(cb) {
+  let done = false;
+  const once = (res) => {
+    if (done) return;
+    done = true;
+    cb(res);
+  };
+  try {
+    const p1 = spawn('xprintidle', [], { stdio: ['ignore', 'pipe', 'ignore'] });
+    let out1 = '';
+    p1.stdout.setEncoding('utf8');
+    p1.stdout.on('data', d => { out1 += d; });
+    p1.on('close', code => {
+      const v1 = Number(out1.trim());
+      if (code === 0 && out1.trim() && !isNaN(v1) && v1 >= 0) {
+        return once({ supported: true, idleMs: Math.floor(v1), locked: false });
+      }
+      try {
+        const p2 = spawn('gdbus', [
+          'call', '--session',
+          '--dest', 'org.gnome.Mutter.IdleMonitor',
+          '--object-path', '/org/gnome/Mutter/IdleMonitor/Core',
+          '--method', 'org.gnome.Mutter.IdleMonitor.GetIdletime'
+        ], { stdio: ['ignore', 'pipe', 'ignore'] });
+        let out2 = '';
+        p2.stdout.setEncoding('utf8');
+        p2.stdout.on('data', d => { out2 += d; });
+        p2.on('close', () => {
+          const m = out2.match(/uint64\s+(\d+)/);
+          if (m) return once({ supported: true, idleMs: Math.floor(Number(m[1])), locked: false });
+          once({ supported: false, idleMs: 0, locked: false });
+        });
+        p2.on('error', () => once({ supported: false, idleMs: 0, locked: false }));
+      } catch (_) {
+        once({ supported: false, idleMs: 0, locked: false });
+      }
+    });
+    p1.on('error', () => {
+      try {
+        const p2 = spawn('gdbus', [
+          'call', '--session',
+          '--dest', 'org.gnome.Mutter.IdleMonitor',
+          '--object-path', '/org/gnome/Mutter/IdleMonitor/Core',
+          '--method', 'org.gnome.Mutter.IdleMonitor.GetIdletime'
+        ], { stdio: ['ignore', 'pipe', 'ignore'] });
+        let out2 = '';
+        p2.stdout.setEncoding('utf8');
+        p2.stdout.on('data', d => { out2 += d; });
+        p2.on('close', () => {
+          const m = out2.match(/uint64\s+(\d+)/);
+          if (m) return once({ supported: true, idleMs: Math.floor(Number(m[1])), locked: false });
+          once({ supported: false, idleMs: 0, locked: false });
+        });
+        p2.on('error', () => once({ supported: false, idleMs: 0, locked: false }));
+      } catch (_) {
+        once({ supported: false, idleMs: 0, locked: false });
+      }
+    });
+  } catch (_) {
+    once({ supported: false, idleMs: 0, locked: false });
+  }
+}
+
+function isProcessAlive(pid) {
+  if (!pid || pid <= 1) return true;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    if (err && err.code === 'EPERM') return true;
+    return false;
+  }
+}
+
+function startDesktopReturnMonitor(onUserReturned, opts = {}) {
+  let child = null;
+  let darwinTimer = null;
+  let parentTimer = null;
+  let stopped = false;
+  const immediateRelease = Boolean(opts.immediateReleaseOnTouch);
+  const enableIdleCheck = opts.enableIdleCheck !== false;
+  let sawGenuineAway = Boolean(opts.initialLocked || Number(opts.initialIdleMs || 0) >= 10000);
+  let activeStreak = 0;
+
+  if (typeof opts.onParentGone === 'function' && opts.initialPpid && opts.initialPpid > 1) {
+    parentTimer = setInterval(() => {
+      if (stopped) return;
+      if (!isProcessAlive(opts.initialPpid)) {
+        cleanup();
+        opts.onParentGone({ reason: 'parent_gone' });
+      }
+    }, 1000);
+  }
+
+  const handleSample = (idleMs, locked) => {
+    if (stopped || !enableIdleCheck || isNaN(idleMs) || idleMs < 0) return;
+    if (locked) {
+      sawGenuineAway = true;
+      activeStreak = 0;
+      return;
+    }
+    if (immediateRelease) {
+      if (idleMs < 2500) {
+        cleanup();
+        onUserReturned({ reason: 'silent_touch' });
+      }
+      return;
+    }
+    if (idleMs >= 10000) {
+      sawGenuineAway = true;
+      activeStreak = 0;
+      return;
+    }
+    if (sawGenuineAway && idleMs < 2500) {
+      activeStreak++;
+      if (activeStreak >= 2) {
+        cleanup();
+        onUserReturned({ reason: 'desk_return' });
+      }
+    } else {
+      activeStreak = 0;
+    }
+  };
+
+  if (enableIdleCheck && process.env.ART_MOCK_IDLE_JSON) {
+    darwinTimer = setInterval(() => {
+      if (stopped) return;
+      try {
+        const m = JSON.parse(process.env.ART_MOCK_IDLE_JSON);
+        if (m && m.supported !== false) {
+          handleSample(Number(m.idleMs || 0), Boolean(m.locked));
+        }
+      } catch (_) {}
+    }, 500);
+  } else if (enableIdleCheck && process.platform === 'win32') {
+    try {
+      const enc = buildWinIdlePsEncoded(1000);
+      child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', enc], {
+        stdio: ['ignore', 'pipe', 'ignore'],
+        windowsHide: true
+      });
+      let buf = '';
+      child.stdout.setEncoding('utf8');
+      child.stdout.on('data', chunk => {
+        if (stopped) return;
+        buf += chunk;
+        const lines = buf.split(/\r?\n/);
+        buf = lines.pop() || '';
+        for (const ln of lines) {
+          const [idleStr, lockStr] = ln.trim().split('|');
+          const v = Number(idleStr);
+          if (!isNaN(v)) handleSample(v, lockStr === '1');
+        }
+      });
+      child.on('error', () => {});
+    } catch (_) {}
+  } else if (enableIdleCheck && process.platform === 'darwin') {
+    darwinTimer = setInterval(() => {
+      if (stopped) return;
+      const p = spawn('ioreg', ['-c', 'IOHIDSystem', '-d', '4'], { stdio: ['ignore', 'pipe', 'ignore'] });
+      let out = '';
+      p.stdout.on('data', d => { out += d; });
+      p.on('close', () => {
+        const m = out.match(/"HIDIdleTime"\s*=\s*(\d+)/);
+        if (m) handleSample(Math.floor(Number(m[1]) / 1000000), false);
+      });
+    }, 3000);
+  } else if (enableIdleCheck && process.platform === 'linux') {
+    darwinTimer = setInterval(() => {
+      if (stopped) return;
+      sampleLinuxIdleMs(res => {
+        if (res && res.supported) handleSample(res.idleMs, Boolean(res.locked));
+      });
+    }, 2500);
+  }
+
+  function cleanup() {
+    stopped = true;
+    if (parentTimer) {
+      clearInterval(parentTimer);
+      parentTimer = null;
+    }
+    if (darwinTimer) {
+      clearInterval(darwinTimer);
+      darwinTimer = null;
+    }
+    if (child && !child.killed) {
+      try { child.kill(); } catch (_) {}
+    }
+  }
+  return cleanup;
+}
+
+function buildMaskedTextFrame(str) {
+  const payload = Buffer.from(str, 'utf8');
+  const mask = crypto.randomBytes(4);
+  const header = Buffer.from([0x81, 0x80 | payload.length]);
+  const masked = Buffer.alloc(payload.length);
+  for (let i = 0; i < payload.length; i++) masked[i] = payload[i] ^ mask[i & 3];
+  return Buffer.concat([header, mask, masked]);
+}
+
+function waitViaWebSocketV2(relayUrl, deviceId, sid, pcToken, timeoutMs, registerCancel) {
+  return new Promise(resolve => {
+    let settled = false;
+    let activeSock = null;
+    let pingTimer = null;
+    const done = val => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (pingTimer) clearInterval(pingTimer);
+      if (activeSock && !activeSock.destroyed) {
+        try { activeSock.destroy(); } catch (_) {}
+      }
+      resolve(val);
+    };
+
+    registerCancel(() => done({ cancelledByDesktop: true }));
+    const timer = setTimeout(() => done(null), timeoutMs);
+
+    try {
+      const u = new URL(
+        `${relayUrl}/v2/ws?deviceId=${encodeURIComponent(deviceId)}&sid=${encodeURIComponent(sid)}`
+      );
+      const mod = u.protocol === 'https:' || u.protocol === 'wss:' ? https : http;
+      const key = crypto.randomBytes(16).toString('base64');
+
+      const req = mod.request({
+        hostname: u.hostname,
+        port: u.port || (mod === https ? 443 : 80),
+        path: u.pathname + u.search,
+        method: 'GET',
+        headers: {
+          'Connection': 'Upgrade',
+          'Upgrade': 'websocket',
+          'Sec-WebSocket-Version': '13',
+          'Sec-WebSocket-Key': key,
+          'Authorization': `Bearer ${pcToken}`
+        }
+      });
+
+      req.on('upgrade', (_res, socket, head) => {
+        activeSock = socket;
+        let buf = head && head.length ? Buffer.from(head) : Buffer.alloc(0);
+
+        pingTimer = setInterval(() => {
+          if (!socket.destroyed) {
+            try { socket.write(buildMaskedTextFrame('ping')); } catch (_) {}
+          }
+        }, 30000);
+
+        const parseFrames = () => {
+          while (buf.length >= 2) {
+            const opcode = buf[0] & 0x0f;
+            let len = buf[1] & 0x7f;
+            let offset = 2;
+            if (len === 126) {
+              if (buf.length < 4) return;
+              len = buf.readUInt16BE(2);
+              offset = 4;
+            } else if (len === 127) {
+              if (buf.length < 10) return;
+              len = Number(buf.readBigUInt64BE(2));
+              offset = 10;
+            }
+            if (buf.length < offset + len) return;
+            const payload = buf.slice(offset, offset + len);
+            buf = buf.slice(offset + len);
+
+            if (opcode === 0x1) {
+              const rawText = payload.toString('utf8');
+              if (rawText === 'pong') continue;
+              try {
+                const parsed = JSON.parse(rawText);
+                if (parsed && parsed.status === 'done') return done(parsed);
+              } catch (_) {}
+            } else if (opcode === 0x9) {
+              try { socket.write(Buffer.from([0x8a, 0x80, 0, 0, 0, 0])); } catch (_) {}
+            } else if (opcode === 0x8) {
+              return done(null);
+            }
+          }
+        };
+
+        if (buf.length) parseFrames();
+        socket.on('data', chunk => {
+          buf = Buffer.concat([buf, chunk]);
+          parseFrames();
+        });
+        socket.on('close', () => done(null));
+        socket.on('error', () => done(null));
+      });
+
+      req.on('response', () => done(null));
+      req.on('error', () => done(null));
+      req.end();
+    } catch (_) {
+      done(null);
+    }
+  });
+}
+
+async function postJsonBounded(url, headers, bodyObj, timeoutMs = 2500) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(bodyObj),
+      signal: ctrl.signal
+    });
+    if (!res.ok) return null;
+    return await res.json().catch(() => null);
+  } catch (_) {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function verifyAndDecryptReply(cfg, resolvedPacket) {
+  if (!resolvedPacket || resolvedPacket.decision !== 'continue' || !resolvedPacket.envelope) {
+    return null;
+  }
+  try {
+    const latestCfg = loadConfig();
+    if (!latestCfg || latestCfg.enabled === false || latestCfg.e2eeKey !== cfg.e2eeKey) {
+      return null;
+    }
+    const guard = loadReplayGuard();
+    const decrypted = await e2ee.decryptJson(cfg.e2eeKey, resolvedPacket.envelope, {
+      deviceId: cfg.deviceId,
+      expectedDirection: 'phone2pc',
+      expectedSenderId: resolvedPacket.phoneId || undefined,
+      replayGuard: guard
+    });
+    if (!decrypted || typeof decrypted !== 'object') return null;
+    if (decrypted.action !== 'desktop' && decrypted.action !== 'continue') return null;
+    saveReplayGuard(guard);
+    if (decrypted.action === 'desktop') {
+      return { decision: 'stop', replyText: null };
+    }
+    const text = typeof decrypted.text === 'string' ? decrypted.text.trim() : '';
+    if (!text || text.length > 16384) return null;
+    return { decision: 'continue', replyText: text };
+  } catch (_) {
+    // Reject any tampered, unauthenticated, or replayed packet silently
+    return null;
+  }
+}
+
+async function runPcStartMode() {
+  let startPlatform = 'antigravity';
+  try {
+    process.stdout.on('error', () => {});
+    const input = await readStdin();
+    startPlatform = detectStartPlatform(input);
+
+    const cfg = loadConfig();
+    const token = cfg && (cfg.pcToken || cfg.deviceToken);
+    if (!cfg || !token || cfg.enabled === false || !isAutoReturnEnabled(cfg)) {
+      writeStartOutput(startPlatform);
+      return;
+    }
+
+    if (input.is_subagent || input.parent_session_id || input.parentConversationId) {
+      writeStartOutput(startPlatform);
+      return;
+    }
+
+    if (startPlatform === 'antigravity' && Number(input.invocationNum || 0) > 0) {
+      writeStartOutput(startPlatform);
+      return;
+    }
+
+    if (typeof input.prompt === 'string' && input.prompt.includes('User replied remotely')) {
+      writeStartOutput(startPlatform);
+      return;
+    }
+
+    if (isRecentRemoteContinuation()) {
+      writeStartOutput(startPlatform);
+      return;
+    }
+
+    const sample = await sampleDesktopIdleOnce(1200);
+    if (sample.supported && (sample.locked || sample.idleMs >= PC_START_ACTIVE_MAX_IDLE_MS)) {
+      writeStartOutput(startPlatform);
+      return;
+    }
+
+    const relayUrl = resolveTrustedRelayUrl(cfg.relayUrl);
+    if (!relayUrl) {
+      writeStartOutput(startPlatform);
+      return;
+    }
+    if (cfg.pcToken) {
+      await postJsonBounded(
+        `${relayUrl}/v2/pc/mode`,
+        {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${cfg.pcToken}`
+        },
+        { desktopActive: true, autoReturn: true },
+        1200
+      );
+    } else {
+      await postJsonBounded(
+        `${relayUrl}/api/device/desktop-active`,
+        {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${cfg.deviceToken}`
+        },
+        { turnOffAway: true },
+        1200
+      );
+    }
+
+    writeStartOutput(startPlatform);
+  } catch (_) {
+    writeStartOutput(startPlatform);
+  }
+}
+
+async function main() {
+  if (process.argv[2] === 'pc-start') {
+    await runPcStartMode();
+    return;
+  }
+
+  let platform = 'antigravity';
+  try {
+    process.stdout.on('error', () => {});
+    const initialPpid = process.ppid;
+    const input = await readStdin();
+    platform = detectPlatform(input);
+
+    const cfg = loadConfig();
+    if (!cfg || !cfg.pcToken || !cfg.deviceId || !cfg.e2eeKey || cfg.enabled === false) {
+      writeStopOutput(platform, 'stop', null);
+      return;
+    }
+
+    if (input.is_subagent || input.parent_session_id || input.parentConversationId) {
+      writeStopOutput(platform, 'stop', null);
+      return;
+    }
+
+    const termReason = input.terminationReason || '';
+    if (
+      termReason === 'USER_CANCELED' ||
+      termReason === 'MAX_INVOCATIONS' ||
+      termReason === 'MAX_FORCED_INVOCATIONS' ||
+      termReason === 'MAX_TOKEN_BUDGET_EXCEEDED'
+    ) {
+      writeStopOutput(platform, 'stop', null);
+      return;
+    }
+
+    const transcriptPath = input.transcriptPath || input.transcript_path || '';
+    const info = inspectTranscript(transcriptPath, platform);
+    if (info.isSubagent) {
+      writeStopOutput(platform, 'stop', null);
+      return;
+    }
+
+    const ws = (Array.isArray(input.workspacePaths) && input.workspacePaths[0]) ||
+               (Array.isArray(input.workspace_roots) && input.workspace_roots[0]) ||
+               input.cwd || '';
+    const projectName = ws ? path.basename(ws) : (os.hostname() || 'Project');
+    const directText = (typeof input.prompt_response === 'string' && input.prompt_response.trim())
+      ? cleanMarkdownForPhone(input.prompt_response)
+      : ((typeof input.last_assistant_message === 'string' && input.last_assistant_message.trim())
+          ? cleanMarkdownForPhone(input.last_assistant_message)
+          : '');
+    const summary = directText || info.summary || 'Step completed.';
+    const conversationId = input.conversationId || input.conversation_id || input.session_id || '';
+    const topic = extractTopic(input, summary);
+    const ideName = platform === 'claude' ? 'Claude Code'
+      : platform === 'codex' ? 'Codex CLI'
+      : platform === 'gemini-cli' ? 'Gemini CLI'
+      : platform === 'cursor' ? 'Cursor'
+      : 'Antigravity';
+
+    const relayUrl = resolveTrustedRelayUrl(cfg.relayUrl);
+    if (!relayUrl) {
+      writeStopOutput(platform, 'stop', null);
+      return;
+    }
+    const authHeaders = {
+      'Content-Type': 'application/json',
+      'Authorization': `Bearer ${cfg.pcToken}`
+    };
+
+    const hcCtrl = new AbortController();
+    const hcTimer = setTimeout(() => hcCtrl.abort(), 4000);
+    const hc = await fetch(`${relayUrl}/v2/health`, { signal: hcCtrl.signal }).catch(() => null);
+    clearTimeout(hcTimer);
+    if (!hc || !hc.ok) {
+      writeStopOutput(platform, 'stop', null);
+      return;
+    }
+
+    const autoReturnOn = isAutoReturnEnabled(cfg);
+    const idleSample = !autoReturnOn
+      ? { supported: false, idleMs: 0, locked: false }
+      : await sampleDesktopIdleOnce(1400);
+    const pcIdle = Boolean(
+      autoReturnOn &&
+      idleSample.supported &&
+      (idleSample.locked || idleSample.idleMs >= PC_IDLE_STANDBY_MS)
+    );
+
+    const convHash = crypto
+      .createHash('sha256')
+      .update(`${projectName}|${conversationId || 'default'}`)
+      .digest('hex')
+      .slice(0, 32);
+
+    const eventType = /error|failed|exception/i.test(termReason) ? 'error' : 'ask';
+    const cardSeq = nextOutSeq();
+    const pushSeq = nextOutSeq();
+
+    const cardEnvelope = await e2ee.encryptJson(
+      cfg.e2eeKey,
+      {
+        projectName,
+        ideName,
+        topic,
+        summary: summary.slice(0, 24000),
+        stepDurationSec: info.stepDurationSec,
+        eventType,
+        createdAt: Date.now()
+      },
+      { deviceId: cfg.deviceId, direction: 'pc2phone', seq: cardSeq }
+    );
+
+    const previewBody = summary.replace(/\s+/g, ' ').trim().slice(0, 200);
+    const pushEnvelope = await e2ee.encryptJson(
+      cfg.e2eeKey,
+      {
+        title: `🤖 ${ideName} · ${projectName}`,
+        body: previewBody,
+        tag: `conv-${convHash.slice(0, 10)}`
+      },
+      { deviceId: cfg.deviceId, direction: 'push', seq: pushSeq }
+    );
+
+    const res = await fetch(`${relayUrl}/v2/pc/agent-stop`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        conversationHash: convHash,
+        pcIdle,
+        stepDurationSec: info.stepDurationSec,
+        eventType,
+        cardEnvelope,
+        pushEnvelope
+      })
+    });
+
+    if (!res.ok) {
+      writeStopOutput(platform, 'stop', null);
+      return;
+    }
+    const stopInit = await res.json();
+    let finalDecision = { decision: 'stop', replyText: null };
+
+    if (stopInit && stopInit.decision === 'wait' && stopInit.sid) {
+      const sid = stopInit.sid;
+      const deadline = Date.now() + 259080000;
+      const isSilentStandby = Boolean(stopInit.silent);
+      let cancelReason = null;
+      let cancelWs = () => {};
+
+      const stopIdleMonitor = startDesktopReturnMonitor(
+        ev => {
+          cancelReason = (ev && ev.reason) || (isSilentStandby ? 'silent_touch' : 'desk_return');
+          cancelWs();
+        },
+        {
+          enableIdleCheck: autoReturnOn,
+          immediateReleaseOnTouch: isSilentStandby,
+          initialIdleMs: idleSample.idleMs,
+          initialLocked: idleSample.locked,
+          initialPpid,
+          onParentGone: () => {
+            cancelReason = 'parent_gone';
+            cancelWs();
+          }
+        }
+      );
+
+      try {
+        let wsFailures = 0;
+        while (Date.now() < deadline && !cancelReason) {
+          const wsOut = await waitViaWebSocketV2(
+            relayUrl,
+            cfg.deviceId,
+            sid,
+            cfg.pcToken,
+            deadline - Date.now(),
+            fn => { cancelWs = fn; }
+          );
+
+          if (cancelReason || (wsOut && wsOut.cancelledByDesktop)) {
+            const reason = cancelReason || (isSilentStandby ? 'silent_touch' : 'desk_return');
+            if (reason === 'parent_gone') {
+              await postJsonBounded(`${relayUrl}/v2/pc/cancel-wait`, authHeaders, {
+                sid,
+                reason: 'parent_gone'
+              }, 3000);
+              return;
+            }
+            if (reason === 'silent_touch') {
+              const cancelData = await postJsonBounded(`${relayUrl}/v2/pc/cancel-wait`, authHeaders, {
+                sid,
+                reason: 'silent_touch'
+              }, 3000);
+              if (cancelData && cancelData.status === 'already_resolved' && cancelData.result) {
+                const verified = await verifyAndDecryptReply(cfg, cancelData.result);
+                if (verified) finalDecision = verified;
+              }
+              break;
+            }
+            await postJsonBounded(`${relayUrl}/v2/pc/mode`, authHeaders, {
+              desktopActive: true
+            }, 3000);
+            break;
+          }
+
+          if (wsOut && wsOut.status === 'done') {
+            if (wsOut.decision === 'continue') {
+              const verified = await verifyAndDecryptReply(cfg, wsOut);
+              if (verified) finalDecision = verified;
+            }
+            break;
+          }
+
+          const pollRes = await fetch(`${relayUrl}/v2/pc/poll`, {
+            headers: {
+              'Authorization': `Bearer ${cfg.pcToken}`,
+              'X-Wait-Sid': sid
+            }
+          }).catch(() => null);
+          if (pollRes && pollRes.ok) {
+            const pollData = await pollRes.json().catch(() => null);
+            if (pollData && pollData.status === 'done') {
+              if (pollData.decision === 'continue') {
+                const verified = await verifyAndDecryptReply(cfg, pollData);
+                if (verified) finalDecision = verified;
+              }
+              break;
+            }
+            wsFailures = 0;
+          } else {
+            wsFailures++;
+          }
+
+          const backoffMs = wsFailures <= 1 ? 2000 : wsFailures <= 4 ? 5000 : 15000;
+          await new Promise(r => setTimeout(r, backoffMs));
+        }
+      } finally {
+        stopIdleMonitor();
+      }
+    }
+
+    if (finalDecision.decision === 'continue' && finalDecision.replyText) {
+      recordRemoteContinuation(conversationId);
+    }
+    writeStopOutput(platform, finalDecision.decision, finalDecision.replyText);
+  } catch (_) {
+    writeStopOutput(platform, 'stop', null);
+  }
+}
+
+if (require.main === module) {
+  main();
+}
+
+module.exports = {
+  startDesktopReturnMonitor,
+  sampleDesktopIdleOnce,
+  isAutoReturnEnabled,
+  inspectTranscript,
+  writeStopOutput,
+  writeStartOutput,
+  detectPlatform,
+  detectStartPlatform,
+  recordRemoteContinuation,
+  isRecentRemoteContinuation,
+  extractTopic
+};
