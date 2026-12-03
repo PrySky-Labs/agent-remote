@@ -1,4 +1,4 @@
-# Agent Remote — Zero-Knowledge E2EE Mobile Remote Control for AI Agents
+# Agent Remote Control — Zero-Knowledge E2EE Mobile Remote Control for AI Agents
 
 [![15s Camera QR · No App or Signup](https://img.shields.io/badge/Setup-15s_Camera_QR_·_No_App_%2F_No_Signup-34D399?style=flat-square&labelColor=141926)](https://remote.prysky.com)
 [![Zero-Knowledge E2EE](https://img.shields.io/badge/Zero--Knowledge_E2EE-AES--256--GCM_(Key_Never_Leaves_Your_Devices)-D6AE62?style=flat-square&labelColor=141926)](https://remote.prysky.com/privacy)
@@ -34,7 +34,7 @@ Inside `claude`, add the marketplace and install in two commands:
 Then ask Claude: **`Pair my phone with Agent Remote`** *(or run `agent-remote pair` in your terminal)*.
 
 ### 2. Google Antigravity 2.0
-Install **Agent Remote** from **Customizations → Marketplace** inside Antigravity 2.0 *(or via CLI: `agy plugin install https://github.com/PrySky-Labs/agent-remote`)*, then click the starter prompt **`Pair my phone with Agent Remote via QR code`**.
+Install **Antigravity Remote Control** from **Customizations → Marketplace** inside Antigravity 2.0 *(or via CLI: `agy plugin install https://github.com/PrySky-Labs/agent-remote`)*, then click the starter prompt **`Pair my phone with Agent Remote via QR code`**.
 
 ### 3. Google Gemini CLI (`geminicli.com/extensions`)
 ```bash
@@ -55,8 +55,8 @@ agent-remote pair
 
 ### 5. Inside Code Editors (`Cursor`, `Antigravity IDE`, `VS Code` Status Bar UI)
 Prefer a built-in Status Bar toggle and side panel inside your editor? Install from:
-* **[Open VSX Registry](https://open-vsx.org/extension/PRYSKY-Studio/ai-agent-remote-control)** (`Cursor`, `Antigravity IDE`, `Windsurf`, `VSCodium`)
-* **[Visual Studio Marketplace](https://marketplace.visualstudio.com/items?itemName=PRYSKY-Studio.ai-agent-remote-control)** (`VS Code`)
+* **[Open VSX Registry](https://open-vsx.org/extension/PRYSKY-Studio/ai-agent-remote-control)** — `Antigravity & Cursor Remote` (`Cursor`, `Antigravity IDE`, `Windsurf`, `VSCodium`)
+* **[Visual Studio Marketplace](https://marketplace.visualstudio.com/items?itemName=PRYSKY-Studio.ai-agent-remote-control)** — `Claude Remote Control` (`VS Code` & `Claude Code`)
 
 ---
 

@@ -9,8 +9,8 @@
   "plugins": [
     {
       "name": "agent-remote",
-      "description": "Zero-knowledge E2EE mobile remote control, lock-screen sound alerts, and hands-free voice replies via 15s camera QR.",
-      "version": "2.0.9",
+      "description": "Claude Code Remote Control — Zero-knowledge E2EE mobile remote control, lock-screen sound alerts, and hands-free voice replies via 15s camera QR.",
+      "version": "2.0.10",
       "author": {
         "name": "PrySky Labs",
         "url": "https://prysky.com"

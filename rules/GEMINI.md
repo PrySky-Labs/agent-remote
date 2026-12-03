@@ -1,4 +1,4 @@
-# Agent Remote (by PrySky Labs) — Agent Context & Guidelines
+# Agent Remote Control (by PrySky Labs) — Agent Context & Guidelines
 
 Agent Remote provides end-to-end encrypted (`AES-256-GCM`, Zero-Knowledge) mobile remote control, lock-screen sound alerts, and hands-free voice replies on the user's phone — even when the computer screen is password-locked (`Win+L` / `Ctrl+Cmd+Q`).
 

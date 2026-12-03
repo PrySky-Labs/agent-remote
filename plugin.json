@@ -1,8 +1,8 @@
 {
   "name": "agent-remote",
-  "displayName": "Agent Remote",
-  "version": "2.0.9",
-  "description": "Zero-knowledge E2EE mobile remote control, lock-screen sound alerts, and hands-free voice replies for AI agents via 15s camera QR.",
+  "displayName": "Antigravity Remote Control",
+  "version": "2.0.10",
+  "description": "Zero-knowledge E2EE mobile remote control, lock-screen sound alerts, and hands-free voice replies for Antigravity 2.0 & Antigravity IDE via 15s camera QR.",
   "logo": "assets/logo.svg",
   "author": {
     "name": "PrySky Labs",
