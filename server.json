@@ -3,7 +3,7 @@
   "name": "io.github.PrySky-Labs/agent-remote",
   "title": "AI Agent Remote Control",
   "description": "Zero-knowledge E2EE mobile remote control, lock-screen alerts & voice replies via 15s camera QR.",
-  "version": "2.0.10",
+  "version": "2.0.11",
   "websiteUrl": "https://remote.prysky.com",
   "repository": {
     "url": "https://github.com/PrySky-Labs/agent-remote",
@@ -12,9 +12,9 @@
   "packages": [
     {
       "registryType": "mcpb",
-      "identifier": "https://github.com/PrySky-Labs/agent-remote/releases/download/v2.0.10/agent-remote.mcpb",
-      "version": "2.0.10",
-      "fileSha256": "6fed36b2f7fa0b837a0b2e3e6e251fcdcac74c4681e5cca7fb3fb031e44667fd",
+      "identifier": "https://github.com/PrySky-Labs/agent-remote/releases/download/v2.0.11/agent-remote.mcpb",
+      "version": "2.0.11",
+      "fileSha256": "ec3a13b0fc6b49aa5952bfe83ce21802b2e9d8463b892df6fa1bd32994d6034d",
       "transport": {
         "type": "stdio"
       }

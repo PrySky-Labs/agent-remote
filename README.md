@@ -1,4 +1,4 @@
-# Agent Remote Control — Zero-Knowledge E2EE Mobile Remote Control for AI Agents
+**Agent Remote** — lock your PC, step away, and steer Claude, Cursor, Antigravity & Codex from your phone by voice or text.
 
 [![15s Camera QR · No App or Signup](https://img.shields.io/badge/Setup-15s_Camera_QR_·_No_App_%2F_No_Signup-34D399?style=flat-square&labelColor=141926)](https://remote.prysky.com)
 [![Zero-Knowledge E2EE](https://img.shields.io/badge/Zero--Knowledge_E2EE-AES--256--GCM_(Key_Never_Leaves_Your_Devices)-D6AE62?style=flat-square&labelColor=141926)](https://remote.prysky.com/privacy)

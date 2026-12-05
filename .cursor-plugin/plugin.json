@@ -2,7 +2,7 @@
   "name": "agent-remote",
   "displayName": "Cursor Agent Remote Control",
   "description": "Zero-knowledge E2EE mobile remote control, lock-screen sound alerts, and hands-free voice replies for Cursor agents via 15s camera QR.",
-  "version": "2.0.10",
+  "version": "2.0.11",
   "author": {
     "name": "PrySky Labs",
     "url": "https://prysky.com"
