@@ -1,7 +1,7 @@
 {
   "name": "agent-remote",
   "displayName": "Antigravity Remote Control",
-  "version": "2.0.11",
+  "version": "2.0.12",
   "description": "Zero-knowledge E2EE mobile remote control, lock-screen sound alerts, and hands-free voice replies for Antigravity 2.0 & Antigravity IDE via 15s camera QR.",
   "logo": "assets/logo.svg",
   "author": {

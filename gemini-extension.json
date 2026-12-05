@@ -1,6 +1,6 @@
 {
   "name": "agent-remote",
-  "version": "2.0.11",
+  "version": "2.0.12",
   "description": "Agent Remote Control — Zero-knowledge E2EE mobile remote control, lock-screen sound alerts, and hands-free voice replies via 15s camera QR (by PrySky Labs).",
   "contextFileName": "rules/GEMINI.md",
   "mcpServers": {

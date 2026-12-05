@@ -13,6 +13,9 @@ const PC_IDLE_STANDBY_MS = 20000;
 const PC_START_ACTIVE_MAX_IDLE_MS = 5000;
 const REMOTE_GUARD_WINDOW_MS = 15000;
 const AUTO_RETURN_DISABLE_TTL_MS = 12 * 3600 * 1000;
+const SILENT_GENUINE_ABSENCE_MS = 10000;
+const PC_START_REQUEST_TIMEOUT_MS = 2500;
+const IDE_ALIVE_FRESH_MS = 60000;
 
 function getConfigDir() {
   if (process.env.ART_CONFIG_DIR) return process.env.ART_CONFIG_DIR;
@@ -449,8 +452,12 @@ function startDesktopReturnMonitor(onUserReturned, opts = {}) {
   let parentTimer = null;
   let stopped = false;
   const immediateRelease = Boolean(opts.immediateReleaseOnTouch);
+  const unlockOnly = Boolean(opts.unlockOnly);
   const enableIdleCheck = opts.enableIdleCheck !== false;
-  let sawGenuineAway = Boolean(opts.initialLocked || Number(opts.initialIdleMs || 0) >= 10000);
+  const absenceMs = Number(opts.awayThresholdMs) > 0 ? Number(opts.awayThresholdMs) : SILENT_GENUINE_ABSENCE_MS;
+  let sawGenuineAway = unlockOnly
+    ? Boolean(opts.initialLocked)
+    : Boolean(opts.initialLocked || Number(opts.initialIdleMs || 0) >= absenceMs);
   let activeStreak = 0;
 
   if (typeof opts.onParentGone === 'function' && opts.initialPpid && opts.initialPpid > 1) {
@@ -477,7 +484,7 @@ function startDesktopReturnMonitor(onUserReturned, opts = {}) {
       }
       return;
     }
-    if (idleMs >= 10000) {
+    if (!unlockOnly && idleMs >= absenceMs) {
       sawGenuineAway = true;
       activeStreak = 0;
       return;
@@ -560,6 +567,159 @@ function startDesktopReturnMonitor(onUserReturned, opts = {}) {
     }
   }
   return cleanup;
+}
+
+// ---------------------------------------------------------------------------
+// Non-activating hold strip for hosts without the IDE extension (Antigravity 2.0, terminal CLIs).
+// Never steals keyboard focus from active windows.
+// ---------------------------------------------------------------------------
+const HOLD_NOTICE_STRINGS = {
+  en: { held: 'Agent is waiting for your reply on the phone', btn: 'Answer here on PC', stopHint: 'To answer on PC, press Stop in the agent chat.' },
+  ru: { held: 'Агент ждёт вашего ответа на телефоне', btn: 'Ответить здесь, на ПК', stopHint: 'Чтобы ответить на ПК, нажмите «Стоп» в чате агента.' },
+  'zh-cn': { held: '代理正在等待您在手机上回复', btn: '在电脑上回复', stopHint: '如需在电脑上回复，请在代理聊天中点击“停止”。' },
+  'pt-br': { held: 'O agente aguarda sua resposta no celular', btn: 'Responder aqui no PC', stopHint: 'Para responder no PC, toque em Parar no chat do agente.' },
+  es: { held: 'El agente espera tu respuesta en el móvil', btn: 'Responder aquí en el PC', stopHint: 'Para responder en el PC, pulsa Detener en el chat del agente.' },
+  de: { held: 'Der Agent wartet auf Ihre Antwort am Handy', btn: 'Hier am PC antworten', stopHint: 'Um am PC zu antworten, im Agent-Chat auf Stopp klicken.' },
+  fr: { held: 'L’agent attend votre réponse sur le téléphone', btn: 'Répondre ici sur le PC', stopHint: 'Pour répondre sur le PC, cliquez sur Stop dans le chat de l’agent.' },
+  ja: { held: 'エージェントがスマホでの返信を待っています', btn: 'このPCで返信', stopHint: 'PCで返信するには、エージェントのチャットで停止を押してください。' },
+  ko: { held: '에이전트가 휴대폰 답장을 기다리고 있습니다', btn: '이 PC에서 답장', stopHint: 'PC에서 답하려면 에이전트 채팅에서 중지를 누르세요.' },
+  tr: { held: 'Ajan telefondaki yanıtınızı bekliyor', btn: 'Burada, PC’de yanıtla', stopHint: 'PC’de yanıtlamak için ajan sohbetinde Durdur’a basın.' }
+};
+
+function detectOsLocaleCode() {
+  let raw = '';
+  try { raw = Intl.DateTimeFormat().resolvedOptions().locale || ''; } catch (_) {}
+  if (!raw) raw = process.env.LC_ALL || process.env.LANG || 'en';
+  raw = String(raw).toLowerCase();
+  if (/^(ru|uk|be|kk)/.test(raw)) return 'ru';
+  if (raw.startsWith('zh')) return 'zh-cn';
+  if (raw.startsWith('pt')) return 'pt-br';
+  for (const c of ['es', 'de', 'fr', 'ja', 'ko', 'tr']) {
+    if (raw.startsWith(c)) return c;
+  }
+  return 'en';
+}
+
+function isIdeExtensionAlive(now = Date.now()) {
+  try {
+    const f = path.join(getConfigDir(), 'ide-alive.json');
+    if (!fs.existsSync(f)) return false;
+    const parsed = JSON.parse(fs.readFileSync(f, 'utf8'));
+    const ts = Number(parsed && parsed.ts) || 0;
+    return ts > 0 && (now - ts) < IDE_ALIVE_FRESH_MS;
+  } catch (_) {
+    return false;
+  }
+}
+
+function hasLocalGraphicalSession() {
+  if (process.env.SSH_CONNECTION || process.env.SSH_TTY || process.env.SSH_CLIENT) return false;
+  if (process.platform === 'linux') {
+    return Boolean(process.env.DISPLAY || process.env.WAYLAND_DISPLAY);
+  }
+  return process.platform === 'win32' || process.platform === 'darwin';
+}
+
+function psQuote(str) {
+  return `'${String(str).replace(/'/g, "''")}'`;
+}
+
+function buildWinHoldStripEncoded(texts, parentPid) {
+  const lines = [
+    'Add-Type -AssemblyName System.Windows.Forms',
+    'Add-Type -AssemblyName System.Drawing',
+    'Add-Type -ReferencedAssemblies System.Windows.Forms,System.Drawing -TypeDefinition @"',
+    'using System;',
+    'using System.Runtime.InteropServices;',
+    'using System.Windows.Forms;',
+    'public class ArHoldStrip : Form {',
+    '  [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr h, int c);',
+    '  protected override bool ShowWithoutActivation { get { return true; } }',
+    '  protected override CreateParams CreateParams { get {',
+    '    CreateParams cp = base.CreateParams;',
+    '    cp.ExStyle |= 0x08000000 | 0x00000008 | 0x00000080;',
+    '    return cp;',
+    '  } }',
+    '  public void ShowNoActivate() { ShowWindow(this.Handle, 4); }',
+    '}',
+    '"@',
+    '$f = New-Object ArHoldStrip',
+    "$f.FormBorderStyle = 'None'",
+    '$f.ShowInTaskbar = $false',
+    "$f.StartPosition = 'Manual'",
+    '$f.BackColor = [System.Drawing.Color]::FromArgb(28, 35, 52)',
+    '$w = 600; $h = 46',
+    '$wa = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea',
+    '$f.Size = New-Object System.Drawing.Size($w, $h)',
+    '$f.Location = New-Object System.Drawing.Point(($wa.Left + [int](($wa.Width - $w) / 2)), ($wa.Top + 8))',
+    '$lbl = New-Object System.Windows.Forms.Label',
+    `$lbl.Text = ${psQuote(texts.held)}`,
+    '$lbl.ForeColor = [System.Drawing.Color]::FromArgb(229, 198, 135)',
+    "$lbl.TextAlign = 'MiddleLeft'",
+    "$lbl.Font = New-Object System.Drawing.Font('Segoe UI', 10)",
+    '$lbl.SetBounds(14, 0, ($w - 214), $h)',
+    '$btn = New-Object System.Windows.Forms.Button',
+    `$btn.Text = ${psQuote(texts.btn)}`,
+    "$btn.FlatStyle = 'Flat'",
+    '$btn.TabStop = $false',
+    '$btn.BackColor = [System.Drawing.Color]::FromArgb(214, 174, 98)',
+    '$btn.ForeColor = [System.Drawing.Color]::FromArgb(0, 16, 85)',
+    "$btn.Font = New-Object System.Drawing.Font('Segoe UI', 9, [System.Drawing.FontStyle]::Bold)",
+    '$btn.SetBounds(($w - 196), 8, 184, 30)',
+    "$btn.Add_Click({ [Console]::Out.WriteLine('ANSWER_PC'); [Console]::Out.Flush(); $f.Close() })",
+    '$f.Controls.Add($lbl)',
+    '$f.Controls.Add($btn)',
+    '$f.Add_Shown({ $f.ShowNoActivate() })',
+    '$t = New-Object System.Windows.Forms.Timer',
+    '$t.Interval = 1000',
+    `$t.Add_Tick({ if (-not (Get-Process -Id ${Number(parentPid) || 0} -ErrorAction SilentlyContinue)) { $f.Close() } })`,
+    '$t.Start()',
+    '[Console]::Out.WriteLine(\'READY\'); [Console]::Out.Flush()',
+    '[System.Windows.Forms.Application]::Run($f)'
+  ];
+  return Buffer.from(lines.join('\n'), 'utf16le').toString('base64');
+}
+
+// Returns a stop() function. onAnswerPc() fires when the user clicks the Windows strip button.
+function startHoldNotice(onAnswerPc, opts = {}) {
+  const noop = () => {};
+  if (process.env.ART_MOCK_IDLE_JSON || process.env.ART_NO_GUI === '1') return noop;
+  if (!opts.force && isIdeExtensionAlive()) return noop;
+  if (!hasLocalGraphicalSession()) return noop;
+
+  const texts = HOLD_NOTICE_STRINGS[detectOsLocaleCode()] || HOLD_NOTICE_STRINGS.en;
+  let child = null;
+  let stopped = false;
+  try {
+    if (process.platform === 'win32') {
+      child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-STA', '-EncodedCommand', buildWinHoldStripEncoded(texts, process.pid)], {
+        stdio: ['ignore', 'pipe', 'ignore'],
+        windowsHide: true
+      });
+      child.stdout.setEncoding('utf8');
+      child.stdout.on('data', chunk => {
+        if (!stopped && String(chunk).includes('ANSWER_PC')) {
+          stopped = true;
+          try { onAnswerPc(); } catch (_) {}
+        }
+      });
+      child.on('error', () => {});
+    } else if (process.platform === 'darwin') {
+      const msg = `${texts.held}. ${texts.stopHint}`.replace(/["\\]/g, '');
+      child = spawn('osascript', ['-e', `display notification "${msg}" with title "Agent Remote"`], { stdio: 'ignore' });
+      child.on('error', () => {});
+    } else if (process.platform === 'linux') {
+      child = spawn('notify-send', ['Agent Remote', `${texts.held}. ${texts.stopHint}`], { stdio: 'ignore' });
+      child.on('error', () => {});
+    }
+  } catch (_) {}
+
+  return () => {
+    stopped = true;
+    if (child && process.platform === 'win32' && !child.killed) {
+      try { child.kill(); } catch (_) {}
+    }
+  };
 }
 
 function buildMaskedTextFrame(str) {
@@ -775,7 +935,7 @@ async function runPcStartMode() {
           'Authorization': `Bearer ${cfg.pcToken}`
         },
         { desktopActive: true, autoReturn: true },
-        1200
+        PC_START_REQUEST_TIMEOUT_MS
       );
     } else {
       await postJsonBounded(
@@ -785,7 +945,7 @@ async function runPcStartMode() {
           'Authorization': `Bearer ${cfg.deviceToken}`
         },
         { turnOffAway: true },
-        1200
+        PC_START_REQUEST_TIMEOUT_MS
       );
     }
 
@@ -954,6 +1114,7 @@ async function main() {
         {
           enableIdleCheck: autoReturnOn,
           immediateReleaseOnTouch: isSilentStandby,
+          unlockOnly: !isSilentStandby,
           initialIdleMs: idleSample.idleMs,
           initialLocked: idleSample.locked,
           initialPpid,
@@ -964,10 +1125,31 @@ async function main() {
         }
       );
 
+      // Ctrl+C / host termination while the agent is held = explicit return to PC
+      const onInterrupt = () => {
+        if (!cancelReason) {
+          cancelReason = 'user_interrupt';
+          cancelWs();
+        }
+      };
+      process.on('SIGINT', onInterrupt);
+      process.on('SIGTERM', onInterrupt);
+
+      // Visible hold notice only for a live phone card (never for silent standby)
+      const stopHoldNotice = isSilentStandby
+        ? () => {}
+        : startHoldNotice(() => {
+          if (!cancelReason) {
+            cancelReason = 'answer_on_pc';
+            cancelWs();
+          }
+        });
+
       try {
         let wsFailures = 0;
-        while (Date.now() < deadline && !cancelReason) {
-          const wsOut = await waitViaWebSocketV2(
+        while (Date.now() < deadline) {
+          // A cancel that fired while we were polling/sleeping is handled right below without waiting
+          const wsOut = cancelReason ? null : await waitViaWebSocketV2(
             relayUrl,
             cfg.deviceId,
             sid,
@@ -985,12 +1167,13 @@ async function main() {
               }, 3000);
               return;
             }
-            if (reason === 'silent_touch') {
+            if (reason === 'silent_touch' || reason === 'answer_on_pc' || reason === 'user_interrupt') {
               const cancelData = await postJsonBounded(`${relayUrl}/v2/pc/cancel-wait`, authHeaders, {
                 sid,
-                reason: 'silent_touch'
+                reason
               }, 3000);
-              if (cancelData && cancelData.status === 'already_resolved' && cancelData.result) {
+              // A phone reply that landed a moment earlier still wins, except after an explicit Ctrl+C
+              if (reason !== 'user_interrupt' && cancelData && cancelData.status === 'already_resolved' && cancelData.result) {
                 const verified = await verifyAndDecryptReply(cfg, cancelData.result);
                 if (verified) finalDecision = verified;
               }
@@ -1031,10 +1214,16 @@ async function main() {
           }
 
           const backoffMs = wsFailures <= 1 ? 2000 : wsFailures <= 4 ? 5000 : 15000;
-          await new Promise(r => setTimeout(r, backoffMs));
+          await new Promise(r => {
+            const t = setTimeout(r, backoffMs);
+            cancelWs = () => { clearTimeout(t); r(); };
+          });
         }
       } finally {
         stopIdleMonitor();
+        stopHoldNotice();
+        process.removeListener('SIGINT', onInterrupt);
+        process.removeListener('SIGTERM', onInterrupt);
       }
     }
 
@@ -1053,6 +1242,13 @@ if (require.main === module) {
 
 module.exports = {
   startDesktopReturnMonitor,
+  startHoldNotice,
+  buildWinHoldStripEncoded,
+  isIdeExtensionAlive,
+  hasLocalGraphicalSession,
+  detectOsLocaleCode,
+  HOLD_NOTICE_STRINGS,
+  PC_START_REQUEST_TIMEOUT_MS,
   sampleDesktopIdleOnce,
   isAutoReturnEnabled,
   inspectTranscript,
