@@ -20,7 +20,7 @@ const core = require('../lib/client-core');
 
 function printHelp() {
   console.log([
-    'Agent Remote v2.0.13 — Zero-Knowledge E2EE Mobile Remote Control (PrySky Labs)',
+    'Agent Remote v2.0.14 — Zero-Knowledge E2EE Mobile Remote Control (PrySky Labs)',
     '',
     'Usage:',
     '  agent-remote pair          Show QR code to connect your phone (15s camera scan, no signup)',

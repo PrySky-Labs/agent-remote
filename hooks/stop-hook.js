@@ -17,6 +17,7 @@ const SILENT_GENUINE_ABSENCE_MS = 10000;
 const PC_START_REQUEST_TIMEOUT_MS = 2500;
 const IDE_ALIVE_FRESH_MS = 60000;
 const DESK_CHIME_MIN_STEP_SEC = 15;
+const DESK_CHIME_FOCUSED_IDLE_MS = 90000;
 
 function getConfigDir() {
   if (process.env.ART_CONFIG_DIR) return process.env.ART_CONFIG_DIR;
@@ -830,10 +831,11 @@ function shouldDeskChime(facts) {
   if (!facts.deskChimeEnabled) return false;
   if (facts.noGuiOrMock) return false;
   if (!facts.hasGraphicalSession) return false;
+  if (facts.platform === 'antigravity') return false;
   if (facts.isSubagent || facts.isCanceledOrLimit || facts.isTestCard) return false;
   if ((Number(facts.stepDurationSec) || 0) < DESK_CHIME_MIN_STEP_SEC) return false;
   if (facts.screenLocked) return false;
-  if (facts.ideFocused && !facts.userIdle) return false;
+  if (facts.ideFocused && (Number(facts.idleMs) || 0) < DESK_CHIME_FOCUSED_IDLE_MS) return false;
   if (facts.livePhoneWait) return false;
   return true;
 }
@@ -865,24 +867,23 @@ function incrementDeskChimeCounter(cfgDir = getConfigDir(), now = Date.now()) {
   return next;
 }
 
-function buildWinDeskChimeEncoded(title, body) {
-  const lines = [
-    'Add-Type -AssemblyName System.Windows.Forms',
-    'Add-Type -AssemblyName System.Drawing',
-    'try { [System.Media.SystemSounds]::Asterisk.Play() } catch {}',
-    '$ni = $null',
-    'try {',
-    '  $ni = New-Object System.Windows.Forms.NotifyIcon',
-    '  $ni.Icon = [System.Drawing.SystemIcons]::Information',
-    "  $ni.Text = 'Agent Remote'",
-    '  $ni.Visible = $true',
-    `  $ni.ShowBalloonTip(5000, ${psQuote(title)}, ${psQuote(body)}, [System.Windows.Forms.ToolTipIcon]::Info)`,
-    '  for ($i = 0; $i -lt 29; $i++) { [System.Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 200 }',
-    '} finally {',
-    '  if ($ni) { $ni.Visible = $false; $ni.Dispose() }',
-    '}'
-  ];
-  return Buffer.from(lines.join('\n'), 'utf16le').toString('base64');
+function launchWinDeskChimeScript(title, body, extraEnv = {}) {
+  const scriptPath = path.join(__dirname, 'desk-chime.ps1');
+  const c = spawn(
+    'conhost.exe',
+    ['--headless', 'powershell.exe', '-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass', '-STA', '-File', scriptPath],
+    {
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true,
+      env: Object.assign({}, process.env, {
+        ART_CHIME_TITLE: String(title || ''),
+        ART_CHIME_BODY: String(body || '')
+      }, extraEnv)
+    }
+  );
+  c.on('error', () => {});
+  c.unref();
 }
 
 function spawnDeskChimeDetached(projectName, topic, opts = {}) {
@@ -897,13 +898,7 @@ function spawnDeskChimeDetached(projectName, topic, opts = {}) {
 
   try {
     if (process.platform === 'win32') {
-      const c = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-STA', '-EncodedCommand', buildWinDeskChimeEncoded(title, body)], {
-        detached: true,
-        stdio: 'ignore',
-        windowsHide: true
-      });
-      c.on('error', () => {});
-      c.unref();
+      launchWinDeskChimeScript(title, body);
       return true;
     }
     if (process.platform === 'darwin') {
@@ -1235,6 +1230,7 @@ async function main() {
     const noGuiOrMock = Boolean(process.env.ART_MOCK_IDLE_JSON || process.env.ART_NO_GUI === '1');
     const hasGraphicalSession = hasLocalGraphicalSession();
     const baseChimeFacts = {
+      platform,
       deskChimeEnabled,
       noGuiOrMock,
       hasGraphicalSession,
@@ -1244,7 +1240,7 @@ async function main() {
       stepDurationSec,
       screenLocked: false,
       ideFocused: false,
-      userIdle: false,
+      idleMs: 0,
       livePhoneWait: false
     };
     const canChimeIfUnlocked = shouldDeskChime(baseChimeFacts);
@@ -1270,7 +1266,7 @@ async function main() {
 
     const [hc, idleSample] = await Promise.all([healthPromise, idlePromise]);
     baseChimeFacts.screenLocked = Boolean(idleSample.supported && idleSample.locked);
-    baseChimeFacts.userIdle = Boolean(idleSample.supported && idleSample.idleMs >= PC_IDLE_STANDBY_MS);
+    baseChimeFacts.idleMs = idleSample.supported ? (Number(idleSample.idleMs) || 0) : 0;
     baseChimeFacts.ideFocused = Boolean(
       isAnyIdeWindowFocused() ||
       (idleSample.supported && isHostForegroundProcess(platform, idleSample.fgProcess))
@@ -1510,6 +1506,7 @@ module.exports = {
   HOLD_NOTICE_STRINGS,
   DESK_CHIME_STRINGS,
   DESK_CHIME_MIN_STEP_SEC,
+  DESK_CHIME_FOCUSED_IDLE_MS,
   PC_START_REQUEST_TIMEOUT_MS,
   shouldDeskChime,
   isHostForegroundProcess,
@@ -1517,7 +1514,7 @@ module.exports = {
   isAnyIdeWindowFocused,
   readDeskChimeCounter,
   incrementDeskChimeCounter,
-  buildWinDeskChimeEncoded,
+  launchWinDeskChimeScript,
   spawnDeskChimeDetached,
   sampleDesktopIdleOnce,
   isAutoReturnEnabled,

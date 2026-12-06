@@ -1,7 +1,7 @@
 {
   "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
   "name": "prysky-labs",
-  "description": "Official PrySky Labs plugins for Claude Code — Zero-Knowledge E2EE mobile remote control, lock-screen alerts, and voice replies.",
+  "description": "PrySky Labs plugins for Claude Code — Zero-Knowledge E2EE mobile remote control, lock-screen alerts, and voice replies.",
   "owner": {
     "name": "PrySky Labs",
     "url": "https://prysky.com"
@@ -9,8 +9,8 @@
   "plugins": [
     {
       "name": "agent-remote",
-      "description": "Claude Code Remote Control — Zero-knowledge E2EE mobile remote control, lock-screen sound alerts, and hands-free voice replies via 15s camera QR.",
-      "version": "2.0.13",
+      "description": "Agent Remote — Zero-knowledge E2EE mobile remote control, lock-screen sound alerts, and hands-free voice replies via 15s camera QR.",
+      "version": "2.0.14",
       "author": {
         "name": "PrySky Labs",
         "url": "https://prysky.com"

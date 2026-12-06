@@ -1,7 +1,7 @@
 {
   "name": "agent-remote",
   "mcpName": "io.github.PrySky-Labs/agent-remote",
-  "version": "2.0.13",
+  "version": "2.0.14",
   "description": "Zero-knowledge E2EE mobile remote control, lock-screen sound alerts, and voice replies for Gemini CLI, Claude Code, Cursor, Antigravity & OpenAI Codex via 15s camera QR.",
   "author": {
     "name": "PrySky Labs",

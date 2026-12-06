@@ -34,7 +34,7 @@ Inside `claude`, add the marketplace and install in two commands:
 Then ask Claude: **`Pair my phone with Agent Remote`** *(or run `agent-remote pair` in your terminal)*.
 
 ### 2. Google Antigravity 2.0
-Install **Antigravity Remote Control** from **Customizations → Marketplace** inside Antigravity 2.0 *(or via CLI: `agy plugin install https://github.com/PrySky-Labs/agent-remote`)*, then click the starter prompt **`Pair my phone with Agent Remote via QR code`**.
+Install **Agent Remote** from **Customizations → Marketplace** inside Antigravity 2.0 *(or via CLI: `agy plugin install https://github.com/PrySky-Labs/agent-remote`)*, then click the starter prompt **`Pair my phone with Agent Remote via QR code`**.
 
 ### 3. Google Gemini CLI (`geminicli.com/extensions`)
 ```bash
@@ -54,9 +54,7 @@ agent-remote pair
 4. **📱 On your phone:** Tap **`Enable Sound`** and choose **`Allow`** so your phone chimes even when locked.
 
 ### 5. Inside Code Editors (`Cursor`, `Antigravity IDE`, `VS Code` Status Bar UI)
-Prefer a built-in Status Bar toggle and side panel inside your editor? Install from:
-* **[Open VSX Registry](https://open-vsx.org/extension/PRYSKY-Studio/ai-agent-remote-control)** — `Antigravity & Cursor Remote` (`Cursor`, `Antigravity IDE`, `Windsurf`, `VSCodium`)
-* **[Visual Studio Marketplace](https://marketplace.visualstudio.com/items?itemName=PRYSKY-Studio.ai-agent-remote-control)** — `Claude Remote Control` (`VS Code` & `Claude Code`)
+Prefer a built-in Status Bar toggle, desktop alert controls, and side panel inside your editor? Visit **[remote.prysky.com](https://remote.prysky.com)** or **[prysky.com](https://prysky.com)** for full workstation setup options.
 
 ---
 

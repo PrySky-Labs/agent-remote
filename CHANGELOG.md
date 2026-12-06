@@ -2,6 +2,9 @@
 
 All notable updates to the open-source **Agent Remote** client bridge by **[PrySky Labs](https://prysky.com)** are documented here.
 
+## [2.0.14] — 2026-12-06
+- Improved Windows desktop chime reliability using a native headless console script, raised focused-window reading grace to 90 seconds, and muted duplicate desktop alerts in hosts that emit their own system notifications.
+
 ## [2.0.13] — 2026-12-06
 - Desktop sound and notification alert when an agent finishes a step or waits for your reply while you are in another window — works out of the box with no phone or signup required.
 - Unpaired workstations no longer hold terminal or editor hooks during desktop idle periods.
