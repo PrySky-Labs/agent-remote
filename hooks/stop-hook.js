@@ -16,6 +16,7 @@ const AUTO_RETURN_DISABLE_TTL_MS = 12 * 3600 * 1000;
 const SILENT_GENUINE_ABSENCE_MS = 10000;
 const PC_START_REQUEST_TIMEOUT_MS = 2500;
 const IDE_ALIVE_FRESH_MS = 60000;
+const DESK_CHIME_MIN_STEP_SEC = 15;
 
 function getConfigDir() {
   if (process.env.ART_CONFIG_DIR) return process.env.ART_CONFIG_DIR;
@@ -130,6 +131,44 @@ function isRecentRemoteContinuation(now = Date.now()) {
     }
   } catch (_) {}
   return false;
+}
+
+function isDeskChimeEnabled(cfg) {
+  return !cfg || cfg.deskChime !== false;
+}
+
+function recordTurnStart(input) {
+  try {
+    const ws = (Array.isArray(input && input.workspacePaths) && input.workspacePaths[0]) ||
+               (Array.isArray(input && input.workspace_roots) && input.workspace_roots[0]) ||
+               (input && input.cwd) || '';
+    const projectName = ws ? path.basename(ws) : (os.hostname() || 'Project');
+    const dir = getConfigDir();
+    fs.mkdirSync(dir, { recursive: true });
+    const f = path.join(dir, 'turn-start.json');
+    const tmp = `${f}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify({ ts: Date.now(), projectName }), 'utf8');
+    fs.renameSync(tmp, f);
+  } catch (_) {}
+}
+
+function resolveStepDurationSec(info, projectName, now = Date.now()) {
+  const f = path.join(getConfigDir(), 'turn-start.json');
+  const fromTranscript = Number(info && info.stepDurationSec) || 0;
+  if (fromTranscript > 0) {
+    try { if (fs.existsSync(f)) fs.unlinkSync(f); } catch (_) {}
+    return fromTranscript;
+  }
+  try {
+    if (!fs.existsSync(f)) return 0;
+    const parsed = JSON.parse(fs.readFileSync(f, 'utf8'));
+    try { fs.unlinkSync(f); } catch (_) {}
+    if (parsed && parsed.projectName === projectName && Number(parsed.ts) > 0) {
+      const elapsedSec = Math.round((now - Number(parsed.ts)) / 1000);
+      if (elapsedSec >= 0 && elapsedSec <= 43200) return elapsedSec;
+    }
+  } catch (_) {}
+  return 0;
 }
 
 function readStdin() {
@@ -282,8 +321,11 @@ function buildWinIdlePsEncoded(loopIntervalMs) {
     '  [DllImport("user32.dll", SetLastError=true)] static extern IntPtr OpenInputDesktop(uint f, bool inh, uint acc);',
     '  [DllImport("user32.dll", SetLastError=true)] static extern bool SwitchDesktop(IntPtr h);',
     '  [DllImport("user32.dll", SetLastError=true)] static extern bool CloseDesktop(IntPtr h);',
+    '  [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();',
+    '  [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);',
     '  public static uint Ms() { LASTINPUTINFO l = new LASTINPUTINFO(); l.cbSize = (uint)Marshal.SizeOf(l); if (!GetLastInputInfo(ref l)) return 0; return unchecked((uint)Environment.TickCount - l.dwTime); }',
     '  public static int Locked() { IntPtr h = OpenInputDesktop(0, false, 0x0100); if (h == IntPtr.Zero) return 1; bool ok = SwitchDesktop(h); CloseDesktop(h); return ok ? 0 : 1; }',
+    '  public static uint FgPid() { IntPtr h = GetForegroundWindow(); if (h == IntPtr.Zero) return 0; uint p = 0; GetWindowThreadProcessId(h, out p); return p; }',
     '}',
     '"@'
   ];
@@ -297,7 +339,11 @@ function buildWinIdlePsEncoded(loopIntervalMs) {
       '}'
     );
   } else {
-    lines.push('[Console]::Out.WriteLine(([AgIdle]::Ms()).ToString() + "|" + ([AgIdle]::Locked()).ToString())');
+    lines.push(
+      "$fg = ''",
+      'try { $fpid = [AgIdle]::FgPid(); if ($fpid -gt 0) { $fp = Get-Process -Id $fpid -ErrorAction SilentlyContinue; if ($fp) { $fg = [string]$fp.ProcessName } } } catch {}',
+      '[Console]::Out.WriteLine(([AgIdle]::Ms()).ToString() + "|" + ([AgIdle]::Locked()).ToString() + "|" + $fg)'
+    );
   }
   return Buffer.from(lines.join('\n'), 'utf16le').toString('base64');
 }
@@ -309,7 +355,8 @@ function sampleDesktopIdleOnce(timeoutMs = 1400) {
       return Promise.resolve({
         supported: Boolean(m.supported !== false),
         idleMs: Number(m.idleMs || 0),
-        locked: Boolean(m.locked)
+        locked: Boolean(m.locked),
+        fgProcess: typeof m.fgProcess === 'string' ? m.fgProcess : ''
       });
     } catch (_) {}
   }
@@ -340,10 +387,10 @@ function sampleDesktopIdleOnce(timeoutMs = 1400) {
         child.stdout.on('data', d => { out += d; });
         child.on('close', () => {
           const line = out.trim().split(/\r?\n/)[0] || '';
-          const [idleStr, lockStr] = line.split('|');
+          const [idleStr, lockStr, fgStr] = line.split('|');
           const v = Number(idleStr);
-          if (!line || isNaN(v)) return finish({ supported: false, idleMs: 0, locked: false });
-          finish({ supported: true, idleMs: v, locked: lockStr === '1' });
+          if (!line || isNaN(v)) return finish({ supported: false, idleMs: 0, locked: false, fgProcess: '' });
+          finish({ supported: true, idleMs: v, locked: lockStr === '1', fgProcess: String(fgStr || '').trim() });
         });
         child.on('error', () => finish({ supported: false, idleMs: 0, locked: false }));
       } catch (_) {
@@ -722,6 +769,167 @@ function startHoldNotice(onAnswerPc, opts = {}) {
   };
 }
 
+// ---------------------------------------------------------------------------
+// Desk Chime: local non-blocking sound + OS notification when IDE is unfocused.
+// Zero delay on stop-hook output (detached + unref); zero external dependencies.
+// ---------------------------------------------------------------------------
+const DESK_CHIME_STRINGS = {
+  en: { waiting: 'Agent is waiting for you', bodyFallback: 'Step completed.' },
+  ru: { waiting: 'Агент ждёт вас', bodyFallback: 'Шаг завершён.' },
+  'zh-cn': { waiting: '代理正在等待您', bodyFallback: '当前步骤已完成。' },
+  'pt-br': { waiting: 'O agente aguarda você', bodyFallback: 'Etapa concluída.' },
+  es: { waiting: 'El agente te espera', bodyFallback: 'Paso completado.' },
+  de: { waiting: 'Der Agent wartet auf Sie', bodyFallback: 'Schritt abgeschlossen.' },
+  fr: { waiting: 'L’agent vous attend', bodyFallback: 'Étape terminée.' },
+  ja: { waiting: 'エージェントが応答を待っています', bodyFallback: 'ステップが完了しました。' },
+  ko: { waiting: '에이전트가 응답을 기다리고 있습니다', bodyFallback: '단계가 완료되었습니다.' },
+  tr: { waiting: 'Ajan sizi bekliyor', bodyFallback: 'Adım tamamlandı.' }
+};
+
+function isAnyIdeWindowFocused(cfgDir = getConfigDir()) {
+  try {
+    if (!fs.existsSync(cfgDir)) return false;
+    const entries = fs.readdirSync(cfgDir);
+    for (const name of entries) {
+      const m = /^ide-focus-(\d+)\.json$/.exec(name);
+      if (!m) continue;
+      const pid = Number(m[1]);
+      const full = path.join(cfgDir, name);
+      if (!pid || !isProcessAlive(pid)) {
+        try { fs.unlinkSync(full); } catch (_) {}
+        continue;
+      }
+      try {
+        const parsed = JSON.parse(fs.readFileSync(full, 'utf8'));
+        if (parsed && parsed.focused === true) return true;
+      } catch (_) {}
+    }
+  } catch (_) {}
+  return false;
+}
+
+function isHostForegroundProcess(platform, processName) {
+  const proc = String(processName || '').trim().replace(/\.exe$/i, '');
+  if (!proc) return false;
+  const plat = String(platform || '').toLowerCase();
+  if (plat === 'antigravity') {
+    return /^antigravity/i.test(proc);
+  }
+  if (plat === 'cursor') {
+    return /^cursor$/i.test(proc);
+  }
+  if (plat === 'claude' || plat === 'codex' || plat === 'gemini-cli') {
+    return /^(?:WindowsTerminal|OpenConsole|conhost|cmd|powershell|pwsh|wezterm-gui|alacritty|Code(?:\s*-\s*Insiders)?|Cursor)$/i.test(proc) ||
+           /^antigravity/i.test(proc);
+  }
+  return false;
+}
+
+function shouldDeskChime(facts) {
+  if (!facts || typeof facts !== 'object') return false;
+  if (!facts.deskChimeEnabled) return false;
+  if (facts.noGuiOrMock) return false;
+  if (!facts.hasGraphicalSession) return false;
+  if (facts.isSubagent || facts.isCanceledOrLimit || facts.isTestCard) return false;
+  if ((Number(facts.stepDurationSec) || 0) < DESK_CHIME_MIN_STEP_SEC) return false;
+  if (facts.screenLocked) return false;
+  if (facts.ideFocused && !facts.userIdle) return false;
+  if (facts.livePhoneWait) return false;
+  return true;
+}
+
+function readDeskChimeCounter(cfgDir = getConfigDir()) {
+  try {
+    const f = path.join(cfgDir, 'desk-chime.json');
+    if (!fs.existsSync(f)) return { count: 0, lastAt: 0 };
+    const parsed = JSON.parse(fs.readFileSync(f, 'utf8'));
+    return {
+      count: Math.max(0, Number(parsed && parsed.count) || 0),
+      lastAt: Number(parsed && parsed.lastAt) || 0
+    };
+  } catch (_) {
+    return { count: 0, lastAt: 0 };
+  }
+}
+
+function incrementDeskChimeCounter(cfgDir = getConfigDir(), now = Date.now()) {
+  const prev = readDeskChimeCounter(cfgDir);
+  const next = { count: prev.count + 1, lastAt: now };
+  try {
+    fs.mkdirSync(cfgDir, { recursive: true });
+    const f = path.join(cfgDir, 'desk-chime.json');
+    const tmp = `${f}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(next) + '\n', 'utf8');
+    fs.renameSync(tmp, f);
+  } catch (_) {}
+  return next;
+}
+
+function buildWinDeskChimeEncoded(title, body) {
+  const lines = [
+    'Add-Type -AssemblyName System.Windows.Forms',
+    'Add-Type -AssemblyName System.Drawing',
+    'try { [System.Media.SystemSounds]::Asterisk.Play() } catch {}',
+    '$ni = $null',
+    'try {',
+    '  $ni = New-Object System.Windows.Forms.NotifyIcon',
+    '  $ni.Icon = [System.Drawing.SystemIcons]::Information',
+    "  $ni.Text = 'Agent Remote'",
+    '  $ni.Visible = $true',
+    `  $ni.ShowBalloonTip(5000, ${psQuote(title)}, ${psQuote(body)}, [System.Windows.Forms.ToolTipIcon]::Info)`,
+    '  for ($i = 0; $i -lt 29; $i++) { [System.Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 200 }',
+    '} finally {',
+    '  if ($ni) { $ni.Visible = $false; $ni.Dispose() }',
+    '}'
+  ];
+  return Buffer.from(lines.join('\n'), 'utf16le').toString('base64');
+}
+
+function spawnDeskChimeDetached(projectName, topic, opts = {}) {
+  if (process.env.ART_MOCK_IDLE_JSON || process.env.ART_NO_GUI === '1') return false;
+  if (!opts.force && !hasLocalGraphicalSession()) return false;
+
+  const loc = opts.locale || detectOsLocaleCode();
+  const s = DESK_CHIME_STRINGS[loc] || DESK_CHIME_STRINGS.en;
+  const cleanProj = String(projectName || 'Project').replace(/[\r\n]+/g, ' ').trim().slice(0, 48) || 'Project';
+  const title = `${s.waiting} · ${cleanProj}`;
+  const body = String(topic || '').replace(/[\r\n]+/g, ' ').trim().slice(0, 140) || s.bodyFallback;
+
+  try {
+    if (process.platform === 'win32') {
+      const c = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-STA', '-EncodedCommand', buildWinDeskChimeEncoded(title, body)], {
+        detached: true,
+        stdio: 'ignore',
+        windowsHide: true
+      });
+      c.on('error', () => {});
+      c.unref();
+      return true;
+    }
+    if (process.platform === 'darwin') {
+      const esc = v => String(v || '').replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+      const script = `display notification "${esc(body)}" with title "${esc(title)}" sound name "Glass"`;
+      const c = spawn('osascript', ['-e', script], { detached: true, stdio: 'ignore' });
+      c.on('error', () => {});
+      c.unref();
+      return true;
+    }
+    if (process.platform === 'linux') {
+      const c1 = spawn('notify-send', ['-a', 'Agent Remote', title, body], { detached: true, stdio: 'ignore' });
+      c1.on('error', () => {});
+      c1.unref();
+      const c2 = spawn('sh', ['-c', 'canberra-gtk-play -i message >/dev/null 2>&1 || paplay /usr/share/sounds/freedesktop/stereo/complete.oga >/dev/null 2>&1 || true'], {
+        detached: true,
+        stdio: 'ignore'
+      });
+      c2.on('error', () => {});
+      c2.unref();
+      return true;
+    }
+  } catch (_) {}
+  return false;
+}
+
 function buildMaskedTextFrame(str) {
   const payload = Buffer.from(str, 'utf8');
   const mask = crypto.randomBytes(4);
@@ -890,8 +1098,7 @@ async function runPcStartMode() {
     startPlatform = detectStartPlatform(input);
 
     const cfg = loadConfig();
-    const token = cfg && (cfg.pcToken || cfg.deviceToken);
-    if (!cfg || !token || cfg.enabled === false || !isAutoReturnEnabled(cfg)) {
+    if (cfg && cfg.enabled === false) {
       writeStartOutput(startPlatform);
       return;
     }
@@ -902,6 +1109,14 @@ async function runPcStartMode() {
     }
 
     if (startPlatform === 'antigravity' && Number(input.invocationNum || 0) > 0) {
+      writeStartOutput(startPlatform);
+      return;
+    }
+
+    recordTurnStart(input);
+
+    const token = cfg && (cfg.pcToken || cfg.deviceToken);
+    if (!cfg || !token || !isAutoReturnEnabled(cfg)) {
       writeStartOutput(startPlatform);
       return;
     }
@@ -969,7 +1184,7 @@ async function main() {
     platform = detectPlatform(input);
 
     const cfg = loadConfig();
-    if (!cfg || !cfg.pcToken || !cfg.deviceId || !cfg.e2eeKey || cfg.enabled === false) {
+    if (cfg && cfg.enabled === false) {
       writeStopOutput(platform, 'stop', null);
       return;
     }
@@ -1001,6 +1216,7 @@ async function main() {
                (Array.isArray(input.workspace_roots) && input.workspace_roots[0]) ||
                input.cwd || '';
     const projectName = ws ? path.basename(ws) : (os.hostname() || 'Project');
+    const stepDurationSec = resolveStepDurationSec(info, projectName);
     const directText = (typeof input.prompt_response === 'string' && input.prompt_response.trim())
       ? cleanMarkdownForPhone(input.prompt_response)
       : ((typeof input.last_assistant_message === 'string' && input.last_assistant_message.trim())
@@ -1015,29 +1231,69 @@ async function main() {
       : platform === 'cursor' ? 'Cursor'
       : 'Antigravity';
 
-    const relayUrl = resolveTrustedRelayUrl(cfg.relayUrl);
-    if (!relayUrl) {
+    const deskChimeEnabled = isDeskChimeEnabled(cfg);
+    const noGuiOrMock = Boolean(process.env.ART_MOCK_IDLE_JSON || process.env.ART_NO_GUI === '1');
+    const hasGraphicalSession = hasLocalGraphicalSession();
+    const baseChimeFacts = {
+      deskChimeEnabled,
+      noGuiOrMock,
+      hasGraphicalSession,
+      isSubagent: false,
+      isCanceledOrLimit: false,
+      isTestCard: Boolean(input.testCard),
+      stepDurationSec,
+      screenLocked: false,
+      ideFocused: false,
+      userIdle: false,
+      livePhoneWait: false
+    };
+    const canChimeIfUnlocked = shouldDeskChime(baseChimeFacts);
+
+    const hasRelayCreds = Boolean(cfg && cfg.pcToken && cfg.deviceId && cfg.e2eeKey);
+    const relayUrl = hasRelayCreds ? resolveTrustedRelayUrl(cfg.relayUrl) : null;
+    const autoReturnOn = hasRelayCreds && isAutoReturnEnabled(cfg);
+    const needIdleSample = autoReturnOn || canChimeIfUnlocked;
+
+    const healthPromise = relayUrl
+      ? (() => {
+          const hcCtrl = new AbortController();
+          const hcTimer = setTimeout(() => hcCtrl.abort(), 4000);
+          return fetch(`${relayUrl}/v2/health`, { signal: hcCtrl.signal })
+            .catch(() => null)
+            .finally(() => clearTimeout(hcTimer));
+        })()
+      : Promise.resolve(null);
+
+    const idlePromise = needIdleSample
+      ? sampleDesktopIdleOnce(1400)
+      : Promise.resolve({ supported: false, idleMs: 0, locked: false, fgProcess: '' });
+
+    const [hc, idleSample] = await Promise.all([healthPromise, idlePromise]);
+    baseChimeFacts.screenLocked = Boolean(idleSample.supported && idleSample.locked);
+    baseChimeFacts.userIdle = Boolean(idleSample.supported && idleSample.idleMs >= PC_IDLE_STANDBY_MS);
+    baseChimeFacts.ideFocused = Boolean(
+      isAnyIdeWindowFocused() ||
+      (idleSample.supported && isHostForegroundProcess(platform, idleSample.fgProcess))
+    );
+
+    const triggerChimeIfEligible = (livePhoneWait) => {
+      const facts = Object.assign({}, baseChimeFacts, { livePhoneWait: Boolean(livePhoneWait) });
+      if (shouldDeskChime(facts)) {
+        incrementDeskChimeCounter();
+        spawnDeskChimeDetached(projectName, topic);
+      }
+    };
+
+    if (!hasRelayCreds || !relayUrl || !hc || !hc.ok) {
+      triggerChimeIfEligible(false);
       writeStopOutput(platform, 'stop', null);
       return;
     }
+
     const authHeaders = {
       'Content-Type': 'application/json',
       'Authorization': `Bearer ${cfg.pcToken}`
     };
-
-    const hcCtrl = new AbortController();
-    const hcTimer = setTimeout(() => hcCtrl.abort(), 4000);
-    const hc = await fetch(`${relayUrl}/v2/health`, { signal: hcCtrl.signal }).catch(() => null);
-    clearTimeout(hcTimer);
-    if (!hc || !hc.ok) {
-      writeStopOutput(platform, 'stop', null);
-      return;
-    }
-
-    const autoReturnOn = isAutoReturnEnabled(cfg);
-    const idleSample = !autoReturnOn
-      ? { supported: false, idleMs: 0, locked: false }
-      : await sampleDesktopIdleOnce(1400);
     const pcIdle = Boolean(
       autoReturnOn &&
       idleSample.supported &&
@@ -1061,7 +1317,7 @@ async function main() {
         ideName,
         topic,
         summary: summary.slice(0, 24000),
-        stepDurationSec: info.stepDurationSec,
+        stepDurationSec,
         eventType,
         createdAt: Date.now()
       },
@@ -1085,7 +1341,7 @@ async function main() {
       body: JSON.stringify({
         conversationHash: convHash,
         pcIdle,
-        stepDurationSec: info.stepDurationSec,
+        stepDurationSec,
         eventType,
         cardEnvelope,
         pushEnvelope
@@ -1093,6 +1349,7 @@ async function main() {
     });
 
     if (!res.ok) {
+      triggerChimeIfEligible(false);
       writeStopOutput(platform, 'stop', null);
       return;
     }
@@ -1103,6 +1360,7 @@ async function main() {
       const sid = stopInit.sid;
       const deadline = Date.now() + 259080000;
       const isSilentStandby = Boolean(stopInit.silent);
+      triggerChimeIfEligible(!isSilentStandby);
       let cancelReason = null;
       let cancelWs = () => {};
 
@@ -1225,6 +1483,8 @@ async function main() {
         process.removeListener('SIGINT', onInterrupt);
         process.removeListener('SIGTERM', onInterrupt);
       }
+    } else {
+      triggerChimeIfEligible(false);
     }
 
     if (finalDecision.decision === 'continue' && finalDecision.replyText) {
@@ -1248,7 +1508,17 @@ module.exports = {
   hasLocalGraphicalSession,
   detectOsLocaleCode,
   HOLD_NOTICE_STRINGS,
+  DESK_CHIME_STRINGS,
+  DESK_CHIME_MIN_STEP_SEC,
   PC_START_REQUEST_TIMEOUT_MS,
+  shouldDeskChime,
+  isHostForegroundProcess,
+  isDeskChimeEnabled,
+  isAnyIdeWindowFocused,
+  readDeskChimeCounter,
+  incrementDeskChimeCounter,
+  buildWinDeskChimeEncoded,
+  spawnDeskChimeDetached,
   sampleDesktopIdleOnce,
   isAutoReturnEnabled,
   inspectTranscript,

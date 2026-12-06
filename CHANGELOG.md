@@ -2,6 +2,10 @@
 
 All notable updates to the open-source **Agent Remote** client bridge by **[PrySky Labs](https://prysky.com)** are documented here.
 
+## [2.0.13] — 2026-12-06
+- Desktop sound and notification alert when an agent finishes a step or waits for your reply while you are in another window — works out of the box with no phone or signup required.
+- Unpaired workstations no longer hold terminal or editor hooks during desktop idle periods.
+
 ## [2.0.12] — 2026-12-05
 - Automatic switch to Phone Mode upon approving a paired phone, with instant return to PC Mode upon unlocking the screen or continuing in desktop chat.
 - Added non-intrusive desktop hold indicator with one-click `Answer here on PC` switch for terminal and standalone agent hosts.

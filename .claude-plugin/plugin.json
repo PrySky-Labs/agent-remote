@@ -1,6 +1,6 @@
 {
   "name": "agent-remote",
-  "version": "2.0.12",
+  "version": "2.0.13",
   "description": "Claude Code Remote Control — Zero-knowledge E2EE mobile remote control, lock-screen sound alerts, and hands-free voice replies for Claude Code via 15s camera QR.",
   "author": {
     "name": "PrySky Labs",
