@@ -2,6 +2,10 @@
 
 All notable updates to the open-source **Agent Remote** client bridge by **[PrySky Labs](https://prysky.com)** are documented here.
 
+## [2.0.16] — 2026-12-08
+- Added native workstation hook setup, foreground window detection, and model recognition for **Grok Build** (desktop & TUI) and **Kiro** (`Kiro` & `Kiro for VS Code`).
+- Added streamlined one-command install guide for `Claude Code v2.1.337+` and `GitHub Copilot CLI`.
+
 ## [2.0.14] — 2026-12-06
 - Improved Windows desktop chime reliability using a native headless console script, raised focused-window reading grace to 90 seconds, and muted duplicate desktop alerts in hosts that emit their own system notifications.
 

@@ -1,4 +1,4 @@
-**Agent Remote** — lock your PC, step away, and steer Claude, Cursor, Antigravity & Codex from your phone by voice or text.
+**Agent Remote** — lock your PC, step away, and steer Claude, Cursor, Grok Build, Antigravity & Codex from your phone by voice or text.
 
 [![15s Camera QR · No App or Signup](https://img.shields.io/badge/Setup-15s_Camera_QR_·_No_App_%2F_No_Signup-34D399?style=flat-square&labelColor=141926)](https://remote.prysky.com)
 [![Zero-Knowledge E2EE](https://img.shields.io/badge/Zero--Knowledge_E2EE-AES--256--GCM_(Key_Never_Leaves_Your_Devices)-D6AE62?style=flat-square&labelColor=141926)](https://remote.prysky.com/privacy)
@@ -6,7 +6,7 @@
 [![By PrySky Labs](https://img.shields.io/badge/By-PrySky_Labs-E5C687?style=flat-square&labelColor=141926)](https://prysky.com)
 [![License MIT](https://img.shields.io/badge/License-MIT-94A3B8?style=flat-square&labelColor=141926)](./LICENSE)
 
-Open-source (`MIT`, zero-dependency) local bridge and MCP plugin for **[Agent Remote](https://remote.prysky.com)** by **[PrySky Labs](https://prysky.com)** — end-to-end encrypted mobile **Human-in-the-Loop (HITL)** remote control for **Claude Code**, **Antigravity 2.0**, **Antigravity IDE**, **Google Gemini CLI**, **Cursor**, **OpenAI Codex CLI**, and **VS Code**.
+Open-source (`MIT`, zero-dependency) local bridge and MCP plugin for **[Agent Remote](https://remote.prysky.com)** by **[PrySky Labs](https://prysky.com)** — end-to-end encrypted mobile **Human-in-the-Loop (HITL)** remote control for **Claude Code**, **Antigravity 2.0**, **Antigravity IDE**, **Google Gemini CLI**, **Cursor**, **Grok Build**, **Kiro**, **OpenAI Codex CLI**, **GitHub Copilot CLI**, and **VS Code**.
 
 Scan a QR code once with your phone's standard camera to receive lock-screen sound alerts, read decrypted agent summaries, and steer your agent by **hands-free voice** or text — even while your computer screen is password-locked (`Win+L` / `Ctrl+Cmd+Q`).
 
@@ -26,34 +26,41 @@ Scan a QR code once with your phone's standard camera to receive lock-screen sou
 ## 15-Second Install Across Agent Platforms
 
 ### 1. Claude Code (`/plugin`)
-Inside `claude`, add the marketplace and install in two commands:
+Inside `claude` (`v2.1.337+`), install directly in one command:
 ```text
-/plugin marketplace add PrySky-Labs/agent-remote
-/plugin install agent-remote@prysky-labs
+/plugin install PrySky-Labs/agent-remote
 ```
+*For Claude Code versions older than `v2.1.337`, first run `/plugin marketplace add PrySky-Labs/agent-remote`, then `/plugin install agent-remote@prysky-labs`.*
+
 Then ask Claude: **`Pair my phone with Agent Remote`** *(or run `agent-remote pair` in your terminal)*.
 
-### 2. Google Antigravity 2.0
+### 2. GitHub Copilot CLI (`copilot`)
+Add the plugin marketplace from your terminal, then run `/plugin install` inside `copilot`:
+```bash
+copilot plugin marketplace add PrySky-Labs/agent-remote
+```
+
+### 3. Google Antigravity 2.0
 Install **Agent Remote** from **Customizations → Marketplace** inside Antigravity 2.0 *(or via CLI: `agy plugin install https://github.com/PrySky-Labs/agent-remote`)*, then click the starter prompt **`Pair my phone with Agent Remote via QR code`**.
 
-### 3. Google Gemini CLI (`geminicli.com/extensions`)
+### 4. Google Gemini CLI (`geminicli.com/extensions`)
 ```bash
 gemini extensions install https://github.com/PrySky-Labs/agent-remote
 ```
 Then inside `gemini`, ask: **`Pair my phone with Agent Remote`**.
 
-### 4. Standalone CLI (`Codex CLI`, Terminal, or Any Workstation)
+### 5. Standalone CLI (`Codex CLI`, `Grok Build`, `Kiro`, Terminal, or Any Workstation)
 Install once globally (`0` dependencies, instant local startup with zero network delay):
 ```bash
 npm install -g github:PrySky-Labs/agent-remote
 agent-remote pair
 ```
-1. **🖥 On your computer:** A QR code appears in your terminal *(and in a crisp local `127.0.0.1` card)*, automatically configuring official lifecycle hooks for installed agents (`Claude Code`, `Gemini CLI`, `Antigravity 2.0`, `Cursor`, `Codex CLI`).
+1. **🖥 On your computer:** A QR code appears in your terminal *(and in a crisp local `127.0.0.1` card)*, automatically configuring official lifecycle hooks for installed agents (`Claude Code`, `Gemini CLI`, `Antigravity 2.0`, `Cursor`, `Grok Build`, `Kiro`, `Codex CLI`).
 2. **📱 On your phone:** Open your phone's standard **Camera** app *(never type URLs manually)* and scan the QR code → tap the link banner *(on iPhone: tap **Share `[↑]`** in Safari → **`Add to Home Screen`** → **`Add`**, then open the **Agent Remote** icon)*.
 3. **🖥 On your computer:** Press **`Enter`** in your terminal *(or click **`Approve Phone`** on the local card)* → your phone and workstation establish an `AES-256-GCM` encrypted link.
 4. **📱 On your phone:** Tap **`Enable Sound`** and choose **`Allow`** so your phone chimes even when locked.
 
-### 5. Inside Code Editors (`Cursor`, `Antigravity IDE`, `VS Code` Status Bar UI)
+### 6. Inside Code Editors (`Cursor`, `Grok Build`, `Antigravity IDE`, `Kiro`, `VS Code` Status Bar UI)
 Prefer a built-in Status Bar toggle, desktop alert controls, and side panel inside your editor? Visit **[remote.prysky.com](https://remote.prysky.com)** or **[prysky.com](https://prysky.com)** for full workstation setup options.
 
 ---
@@ -70,7 +77,7 @@ agent-remote disconnect   # Revoke phones & rotate AES-256-GCM key
 agent-remote uninstall    # Cleanly remove local hooks
 ```
 
-### Manual MCP Server Config (`stdio` — Instant Local Start)
+### Cursor / Grok Build / Any MCP Client (`mcp.json`)
 First install globally once (`npm install -g github:PrySky-Labs/agent-remote`), then add to your MCP config:
 
 **macOS & Linux:**

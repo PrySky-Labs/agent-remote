@@ -254,19 +254,43 @@ function inspectTranscript(transcriptPath, platform) {
   return out;
 }
 
-function detectPlatform(input) {
+function getCliPlatformHint(argv) {
+  const list = Array.isArray(argv) ? argv : process.argv.slice(2);
+  for (const arg of list) {
+    const m = /^--platform=(grok|kiro|cursor|claude|codex|gemini-cli|antigravity)$/i.exec(String(arg || '').trim());
+    if (m) return m[1].toLowerCase();
+  }
+  return '';
+}
+
+function isGrokFamilyModel(modelName) {
+  return /^grok(?:[-_.\s0-9]|$)/i.test(String(modelName || '').trim());
+}
+
+function detectPlatform(input, argv) {
+  const hint = getCliPlatformHint(argv);
+  if (hint) return hint;
   if (!input || typeof input !== 'object') return 'antigravity';
+  const tp = String(input.transcript_path || input.transcriptPath || '');
+  if (input.kiro_hook || /[/\\]\.kiro[/\\]/i.test(tp)) return 'kiro';
   if (input.hook_event_name === 'AfterAgent' || typeof input.prompt_response === 'string') return 'gemini-cli';
+  if (Array.isArray(input.workspace_roots) || typeof input.loop_count === 'number') return 'cursor';
+  if (/[/\\](?:\.grok|Grok(?:\s+Build)?)[/\\]/i.test(tp)) return 'grok';
+  if (isGrokFamilyModel(input.model) && typeof input.turn_id !== 'string') return 'grok';
   if (typeof input.turn_id === 'string' || ('last_assistant_message' in input && typeof input.model === 'string')) return 'codex';
   if (typeof input.hook_event_name === 'string') return 'claude';
-  if (Array.isArray(input.workspace_roots) || typeof input.loop_count === 'number') return 'cursor';
   return 'antigravity';
 }
 
-function detectStartPlatform(input) {
+function detectStartPlatform(input, argv) {
+  const hint = getCliPlatformHint(argv);
+  if (hint) return hint;
   if (!input || typeof input !== 'object') return 'antigravity';
+  const tp = String(input.transcript_path || input.transcriptPath || '');
+  if (input.kiro_hook || /[/\\]\.kiro[/\\]/i.test(tp)) return 'kiro';
   if (input.hook_event_name === 'BeforeAgent') return 'gemini-cli';
   if (input.hook_event_name === 'beforeSubmitPrompt' || Array.isArray(input.workspace_roots)) return 'cursor';
+  if (/[/\\](?:\.grok|Grok(?:\s+Build)?)[/\\]/i.test(tp) || isGrokFamilyModel(input.model)) return 'grok';
   if (input.hook_event_name === 'UserPromptSubmit') return 'claude';
   return 'antigravity';
 }
@@ -274,7 +298,7 @@ function detectStartPlatform(input) {
 function writeStartOutput(platform) {
   if (platform === 'gemini-cli') {
     process.stdout.write('{"decision":"allow"}\n');
-  } else if (platform === 'cursor' || platform === 'claude' || platform === 'codex') {
+  } else if (platform === 'cursor' || platform === 'claude' || platform === 'codex' || platform === 'grok' || platform === 'kiro') {
     process.stdout.write('{"continue":true}\n');
   } else {
     process.stdout.write('{}\n');
@@ -302,7 +326,7 @@ function writeStopOutput(platform, decision, replyText) {
 
   if (platform === 'gemini-cli') {
     process.stdout.write(JSON.stringify({ decision: 'deny', reason: formattedReason }) + '\n');
-  } else if (platform === 'claude' || platform === 'codex') {
+  } else if (platform === 'claude' || platform === 'codex' || platform === 'grok' || platform === 'kiro') {
     process.stdout.write(JSON.stringify({ decision: 'block', reason: formattedReason }) + '\n');
   } else if (platform === 'cursor') {
     process.stdout.write(JSON.stringify({ followup_message: formattedReason }) + '\n');
@@ -817,10 +841,10 @@ function isHostForegroundProcess(platform, processName) {
     return /^antigravity/i.test(proc);
   }
   if (plat === 'cursor') {
-    return /^cursor$/i.test(proc);
+    return /^(?:cursor|grok(?:[\s_-]*build)?)$/i.test(proc);
   }
-  if (plat === 'claude' || plat === 'codex' || plat === 'gemini-cli') {
-    return /^(?:WindowsTerminal|OpenConsole|conhost|cmd|powershell|pwsh|wezterm-gui|alacritty|Code(?:\s*-\s*Insiders)?|Cursor)$/i.test(proc) ||
+  if (plat === 'grok' || plat === 'kiro' || plat === 'claude' || plat === 'codex' || plat === 'gemini-cli') {
+    return /^(?:WindowsTerminal|OpenConsole|conhost|cmd|powershell|pwsh|wezterm-gui|alacritty|Code(?:\s*-\s*Insiders)?|Cursor|Grok(?:[\s_-]*Build)?|Kiro)$/i.test(proc) ||
            /^antigravity/i.test(proc);
   }
   return false;
@@ -1085,8 +1109,23 @@ async function verifyAndDecryptReply(cfg, resolvedPacket) {
   }
 }
 
+function resolveIdeDisplayName(platform, input) {
+  if (platform === 'grok') return 'Grok Build';
+  if (platform === 'kiro') return 'Kiro';
+  if (platform === 'claude') return 'Claude Code';
+  if (platform === 'codex') return 'Codex CLI';
+  if (platform === 'gemini-cli') return 'Gemini CLI';
+  if (platform === 'cursor') {
+    const tp = String((input && (input.transcript_path || input.transcriptPath)) || '');
+    if (isGrokFamilyModel(input && input.model) || /[/\\](?:\.grok|Grok(?:\s+Build)?)[/\\]/i.test(tp)) {
+      return 'Grok Build';
+    }
+    return 'Cursor';
+  }
+  return 'Antigravity';
+}
 async function runPcStartMode() {
-  let startPlatform = 'antigravity';
+  let startPlatform = getCliPlatformHint() || 'antigravity';
   try {
     process.stdout.on('error', () => {});
     const input = await readStdin();
@@ -1171,7 +1210,7 @@ async function main() {
     return;
   }
 
-  let platform = 'antigravity';
+  let platform = getCliPlatformHint() || 'antigravity';
   try {
     process.stdout.on('error', () => {});
     const initialPpid = process.ppid;
@@ -1220,11 +1259,7 @@ async function main() {
     const summary = directText || info.summary || 'Step completed.';
     const conversationId = input.conversationId || input.conversation_id || input.session_id || '';
     const topic = extractTopic(input, summary);
-    const ideName = platform === 'claude' ? 'Claude Code'
-      : platform === 'codex' ? 'Codex CLI'
-      : platform === 'gemini-cli' ? 'Gemini CLI'
-      : platform === 'cursor' ? 'Cursor'
-      : 'Antigravity';
+    const ideName = resolveIdeDisplayName(platform, input);
 
     const deskChimeEnabled = isDeskChimeEnabled(cfg);
     const noGuiOrMock = Boolean(process.env.ART_MOCK_IDLE_JSON || process.env.ART_NO_GUI === '1');
@@ -1523,6 +1558,9 @@ module.exports = {
   writeStartOutput,
   detectPlatform,
   detectStartPlatform,
+  getCliPlatformHint,
+  isGrokFamilyModel,
+  resolveIdeDisplayName,
   recordRemoteContinuation,
   isRecentRemoteContinuation,
   extractTopic
