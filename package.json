@@ -1,7 +1,7 @@
 {
   "name": "agent-remote",
   "mcpName": "io.github.PrySky-Labs/agent-remote",
-  "version": "2.0.18",
+  "version": "2.0.19",
   "description": "Coding from Phone (Agent Remote) — Zero-knowledge E2EE mobile voice remote control, lock-screen sound alerts & hands-free replies for Claude Code, OpenAI Codex, Gemini CLI, Grok Build, Cursor & Antigravity via 15s camera QR.",
   "author": {
     "name": "PrySky Labs",

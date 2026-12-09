@@ -1,7 +1,7 @@
 {
   "name": "agent-remote",
   "displayName": "Coding from Phone",
-  "version": "2.0.18",
+  "version": "2.0.19",
   "description": "Coding from Phone (Agent Remote) for Google Antigravity — Zero-knowledge E2EE mobile voice remote control, lock-screen sound alerts & hands-free replies for Antigravity 2.0, Antigravity IDE & Gemini CLI via 15s camera QR.",
   "logo": "assets/logo.svg",
   "author": {

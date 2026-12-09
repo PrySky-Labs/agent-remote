@@ -10,7 +10,7 @@
     {
       "name": "agent-remote",
       "description": "Coding from Phone (Agent Remote) for Claude Code — Zero-knowledge E2EE mobile voice remote control, lock-screen sound alerts & hands-free voice replies via 15s camera QR.",
-      "version": "2.0.18",
+      "version": "2.0.19",
       "author": {
         "name": "PrySky Labs",
         "url": "https://prysky.com"

@@ -2,6 +2,9 @@
 
 All notable updates to the open-source **Coding from Phone (Agent Remote)** client bridge by **[PrySky Labs](https://prysky.com)** are documented here.
 
+## [2.0.19] — 2026-12-09
+- Added native **Devin Desktop** host label recognition for mobile connection verification cards and expanded `GitHub Copilot CLI` terminal bridge setup instructions.
+
 ## [2.0.18] — 2026-12-09
 - Added step-by-step setup walkthrough links, remote workflow comparison table (`15s QR` vs. `SSH / Tailscale` and `RDP`), and a Frequently Asked Questions (`FAQ`) section for locked-screen (`Win+L`) and voice-to-draft workflows.
 
