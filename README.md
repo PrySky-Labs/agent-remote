@@ -12,6 +12,8 @@ Scan a QR code once with your phone's standard camera to receive lock-screen sou
 
 ![Agent Remote — Mobile Web Console & Workstation Demo](https://remote.prysky.com/demo-gh.gif)
 
+**[→ Official Walkthrough & Setup Guide on prysky.com ↗](https://prysky.com/extensions/agent-remote/)** · **[Open Mobile Web Console (remote.prysky.com) ↗](https://remote.prysky.com)**
+
 ---
 
 ## Why Developers Choose Agent Remote
@@ -61,7 +63,7 @@ agent-remote pair
 4. **📱 On your phone:** Tap **`Enable Sound`** and choose **`Allow`** so your phone chimes even when locked.
 
 ### 6. Inside Code Editors (`Cursor`, `Grok Build`, `Antigravity IDE`, `Kiro`, `VS Code` Status Bar UI)
-Prefer a built-in Status Bar toggle, desktop alert controls, and side panel inside your editor? Visit **[remote.prysky.com](https://remote.prysky.com)** or **[prysky.com](https://prysky.com)** for full workstation setup options.
+Prefer a built-in Status Bar toggle, desktop alert controls, and side panel inside your editor? Visit **[prysky.com/extensions/agent-remote](https://prysky.com/extensions/agent-remote/)** or **[remote.prysky.com](https://remote.prysky.com)** for full workstation setup options.
 
 ---
 
@@ -117,9 +119,46 @@ Exposes 5 tools: `agent_remote_status`, `agent_remote_pair`, `agent_remote_appro
 
 ---
 
+## Why Coding from Phone Beats Manual Remote Setups
+
+| Capability | Coding from Phone (`15s QR`) | `SSH` + `Tailscale` + Mobile Terminal | Remote Desktop (`RDP` / `VNC` on 6" Screen) | DIY Messenger Bots |
+|---|---|---|---|---|
+| **First-time setup** | **15 seconds:** scan QR with standard phone camera, approve on PC | 30–60 min of SSH keys, VPN mesh, firewall & `tmux` setup | Heavy desktop client, port/VPN rules & display scaling | Manual bot registration, copied API tokens & custom scripts |
+| **Voice coding on the go** | **Hands-free Voice-to-Draft:** append multiple voice clips & edit text before sending | Tiny terminal keyboard, broken multiline paste & dropped shells | Pinch-zooming a 4K desktop window on a smartphone | Raw voice notes or unformatted text without draft review |
+| **Locked PC (`Win+L`) & busy queue** | **Works behind password-locked `Win+L`** + up to **50 queued tasks (72h)** | Drops active prompt view when mobile cell network switches | Often blank or blocked while workstation lock screen is active | No native multi-agent busy queue or instant desk auto-return |
+| **Source code & prompt privacy** | **Zero-Knowledge `AES-256-GCM`:** encryption key never leaves your PC & phone | Full shell access exposed if VPN or mobile SSH key is compromised | Streams full screen pixels over the network | Plaintext code & prompts stored on third-party chat servers |
+
+---
+
+## Frequently Asked Questions (FAQ)
+
+### How do I control Claude Code, Cursor, or Antigravity from my phone without SSH or Tailscale?
+Run `agent-remote pair` (or install the plugin inside your agent), scan the QR code with your iPhone or Android camera, and approve the pairing on your computer. No SSH daemon, port forwarding, VPN mesh, Tailscale client, or separate mobile app store download is required.
+
+### Does Coding from Phone work when my PC or Mac screen is password-locked (`Win+L`)?
+Yes. As long as your computer is awake (not in System Sleep or Hibernate) and your terminal or editor remains open behind the lock screen (`Win+L` on Windows or `Ctrl+Cmd+Q` on macOS), your local agent keeps running, pushes encrypted alerts to your phone, and executes your replies immediately.
+
+### How does hands-free voice coding prevent half-spoken prompts from sending?
+Speech is transcribed into an editable draft box on your phone rather than auto-submitting on silence. You can speak naturally for 20–60 seconds, append extra voice clips into the same draft, refine technical identifiers by hand, and tap **`↑`** only when ready.
+
+### How does Zero-Knowledge E2EE protect my source code and prompts?
+Your 256-bit `AES-256-GCM` key is generated locally via `crypto.randomBytes(32)` and paired directly to your phone. Relay servers see only authenticated ciphertext, never receive your key, and cannot read your code summaries or forge commands.
+
+---
+
 ## Security & Links
 
 * **True End-to-End Encryption (`AES-256-GCM`):** Every agent report, push preview, and reply is authenticated and encrypted end-to-end. Anything failing GCM tag verification is rejected (`fail-closed`).
+* **Official Walkthrough & Setup Guide:** [prysky.com/extensions/agent-remote](https://prysky.com/extensions/agent-remote/)
 * **MCP Directory & Inspector:** Browse tools and inspect the server schema on [Glama MCP Directory](https://glama.ai/mcp/servers/PrySky-Labs/agent-remote) *(including online testing via [MCP Inspector](https://glama.ai/mcp/inspector))*.
 * **Pricing & Legal:** [Pricing (`$0` Launch Promo + Free Forever)](https://remote.prysky.com/pricing) · [Privacy Policy](https://remote.prysky.com/privacy) · [Terms](https://remote.prysky.com/terms) · [Refund Policy](https://remote.prysky.com/refunds)
-* **Built by [PrySky Labs](https://prysky.com)** — MIT License. Independent developer tool; not affiliated with Google, Anthropic, Cursor, OpenAI, or Microsoft.
+
+---
+
+## Related Local-First Developer Tools by PrySky Labs
+
+* **[AI Usage, Cost & Quota](https://prysky.com/extensions/ai-usage-cost-quota/)** — Live subscription usage meters, 5-hour window reset timers, and token spend tracking across AI coding agents in one status bar shelf.
+* **[AI Voice Mic](https://prysky.com/extensions/ai-voice-mic/)** — Instant local-hotkey voice dictation straight into AI agent chats, terminals, and code editors.
+* **[Env Shield](https://prysky.com/extensions/hide-env-secrets/)** — One-click `.env` secret masking for screen shares and automatic ignore-file protection across AI coding agents.
+
+**Built by [PrySky Labs](https://prysky.com)** — MIT License. Independent developer tool; not affiliated with Google, Anthropic, Cursor, OpenAI, xAI, or Microsoft.

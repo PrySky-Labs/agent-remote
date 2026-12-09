@@ -1,12 +1,12 @@
 {
   "name": "agent-remote",
-  "version": "2.0.17",
+  "version": "2.0.18",
   "description": "Coding from Phone (Agent Remote) for Claude Code — Zero-knowledge E2EE mobile voice remote control, lock-screen sound alerts & hands-free voice replies for Claude Code and local CLI workflows via 15s camera QR.",
   "author": {
     "name": "PrySky Labs",
     "url": "https://prysky.com"
   },
-  "homepage": "https://remote.prysky.com",
+  "homepage": "https://prysky.com/extensions/agent-remote/",
   "repository": "https://github.com/PrySky-Labs/agent-remote",
   "license": "MIT",
   "hooks": "./hooks/claude-hooks.json",
