@@ -1,4 +1,4 @@
-**Agent Remote** — lock your PC, step away, and steer Claude, Cursor, Grok Build, Antigravity & Codex from your phone by voice or text.
+**Coding from Phone** (**Agent Remote**) — lock your PC, step away, and steer Claude, Codex, Copilot, Grok Build, Cursor & Antigravity from your phone by voice or text.
 
 [![15s Camera QR · No App or Signup](https://img.shields.io/badge/Setup-15s_Camera_QR_·_No_App_%2F_No_Signup-34D399?style=flat-square&labelColor=141926)](https://remote.prysky.com)
 [![Zero-Knowledge E2EE](https://img.shields.io/badge/Zero--Knowledge_E2EE-AES--256--GCM_(Key_Never_Leaves_Your_Devices)-D6AE62?style=flat-square&labelColor=141926)](https://remote.prysky.com/privacy)
@@ -6,7 +6,7 @@
 [![By PrySky Labs](https://img.shields.io/badge/By-PrySky_Labs-E5C687?style=flat-square&labelColor=141926)](https://prysky.com)
 [![License MIT](https://img.shields.io/badge/License-MIT-94A3B8?style=flat-square&labelColor=141926)](./LICENSE)
 
-Open-source (`MIT`, zero-dependency) local bridge and MCP plugin for **[Agent Remote](https://remote.prysky.com)** by **[PrySky Labs](https://prysky.com)** — end-to-end encrypted mobile **Human-in-the-Loop (HITL)** remote control for **Claude Code**, **Antigravity 2.0**, **Antigravity IDE**, **Google Gemini CLI**, **Cursor**, **Grok Build**, **Kiro**, **OpenAI Codex CLI**, **GitHub Copilot CLI**, and **VS Code**.
+Open-source (`MIT`, zero-dependency) local bridge and MCP plugin for **[Coding from Phone (Agent Remote)](https://remote.prysky.com)** by **[PrySky Labs](https://prysky.com)** — end-to-end encrypted mobile **Human-in-the-Loop (HITL)** voice remote control for **Claude Code**, **Antigravity 2.0**, **Antigravity IDE**, **Google Gemini CLI**, **Cursor**, **Grok Build**, **Kiro**, **OpenAI Codex CLI**, **GitHub Copilot CLI**, and **VS Code**.
 
 Scan a QR code once with your phone's standard camera to receive lock-screen sound alerts, read decrypted agent summaries, and steer your agent by **hands-free voice** or text — even while your computer screen is password-locked (`Win+L` / `Ctrl+Cmd+Q`).
 

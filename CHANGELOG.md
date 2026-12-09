@@ -1,6 +1,9 @@
-# Changelog — Agent Remote
+# Changelog — Coding from Phone (Agent Remote)
 
-All notable updates to the open-source **Agent Remote** client bridge by **[PrySky Labs](https://prysky.com)** are documented here.
+All notable updates to the open-source **Coding from Phone (Agent Remote)** client bridge by **[PrySky Labs](https://prysky.com)** are documented here.
+
+## [2.0.17] — 2026-12-08
+- Unified product title to **Coding from Phone** across editors, CLI extensions, and MCP manifests, with automated MCP Registry release publishing and dynamic CLI/MCP version reporting.
 
 ## [2.0.16] — 2026-12-08
 - Added native workstation hook setup, foreground window detection, and model recognition for **Grok Build** (desktop & TUI) and **Kiro** (`Kiro` & `Kiro for VS Code`).

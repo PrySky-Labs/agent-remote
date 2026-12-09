@@ -1,8 +1,8 @@
 {
   "name": "agent-remote",
-  "displayName": "Agent Remote",
-  "description": "Zero-knowledge E2EE mobile remote control, lock-screen sound alerts, and hands-free voice replies for Cursor agents via 15s camera QR.",
-  "version": "2.0.16",
+  "displayName": "Coding from Phone",
+  "description": "Coding from Phone (Agent Remote) for Cursor — Zero-knowledge E2EE mobile voice remote control, lock-screen sound alerts & hands-free replies for Cursor (Grok Build) and terminal agents via 15s camera QR.",
+  "version": "2.0.17",
   "author": {
     "name": "PrySky Labs",
     "url": "https://prysky.com"
@@ -13,6 +13,7 @@
   "logo": "assets/logo.svg",
   "category": "Productivity",
   "keywords": [
+    "coding-from-phone",
     "remote-control",
     "mobile",
     "voice",

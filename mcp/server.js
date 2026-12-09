@@ -13,7 +13,7 @@ const core = require('../lib/client-core');
 
 const SERVER_INFO = {
   name: 'agent-remote',
-  version: '2.0.14'
+  version: require('../package.json').version
 };
 
 const TOOLS = [

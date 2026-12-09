@@ -1,9 +1,9 @@
 ---
 name: agent-remote
-description: Pair the user's mobile phone via 15s Zero-Knowledge E2EE QR, check Antigravity Remote Control status, or switch between Phone Mode (lock-screen alerts & voice replies behind Win+L) and PC Mode. Use whenever the user mentions Antigravity Remote Control, Agent Remote, mobile remote control, phone alerts, stepping away from their desk, or pairing their phone.
+description: Pair the user's mobile phone via 15s Zero-Knowledge E2EE QR, check Coding from Phone (Agent Remote) status, or switch between Phone Mode (lock-screen alerts & voice replies behind Win+L) and PC Mode. Use whenever the user mentions Coding from Phone, Agent Remote, mobile remote control, phone alerts, stepping away from their desk, or pairing their phone.
 ---
 
-# Antigravity Remote Control (by PrySky Labs)
+# Coding from Phone — Agent Remote (by PrySky Labs)
 
 Use the `agent-remote` MCP server tools to manage end-to-end encrypted (`AES-256-GCM`) mobile remote control for this workstation:
 
