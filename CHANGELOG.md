@@ -2,6 +2,10 @@
 
 All notable updates to the open-source **Agent Remote — Coding from Phone** client bridge by **[PrySky Labs](https://prysky.com)** are documented here.
 
+## [2.0.28] — 2026-12-16
+- Fixed lock-screen (`Win+L`) mobile push alerts so completed agent steps ring on your paired phone automatically whenever your workstation is locked, even if Desktop Mode remained active from an earlier session.
+- Eliminated background desktop turn-counter writes once a smartphone is paired for zero extra disk or hook overhead during daily coding.
+
 ## [2.0.26] — 2026-12-16
 - Added mobile multi-agent switcher and one-tap **Cross-check** support when paired with the workstation extension, allowing you to steer or review work across local CLI agents (`Claude`, `Codex`, `Gemini`, `Copilot`) from your phone even while your PC is locked (`Win+L`).
 - Added friend invite bonus support (`+3 months` of Pro for both you and each invited colleague) directly from the mobile console and workstation panel, with Launch Promo extended through **March 15, 2027**.

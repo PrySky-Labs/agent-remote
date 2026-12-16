@@ -467,7 +467,7 @@ function evaluatePreToolDecision(verified, toolName) {
 }
 
 function buildHookUserAgent(cfg, fallbackIdeName, platform) {
-  const ver = String((cfg && cfg.extVersion) || '2.0.27').replace(/[^0-9A-Za-z._-]/g, '') || '2.0.27';
+  const ver = String((cfg && cfg.extVersion) || '2.0.28').replace(/[^0-9A-Za-z._-]/g, '') || '2.0.28';
   const app = String((cfg && cfg.ideAppName) || fallbackIdeName || 'IDE').replace(/[();]/g, '').trim() || 'IDE';
   const ed = String((cfg && cfg.edition) || (platform === 'kiro' ? 'kiro' : 'intl')).replace(/[^0-9A-Za-z_-]/g, '') || 'intl';
   const st = (cfg && cfg.store === 'ms') ? 'ms' : 'ovsx';
@@ -1202,6 +1202,32 @@ function shouldDeskChime(facts) {
   return true;
 }
 
+function isBridgeOfferPending(cfg) {
+  return !(cfg && (cfg.deskChimeBridgeShown === true || cfg.pairedKnown === true));
+}
+
+function computeStopIdleFlags({ autoReturnOn, idleSample, idleThresholdMs = PC_IDLE_STANDBY_MS } = {}) {
+  const supported = Boolean(idleSample && idleSample.supported);
+  const pcLocked = Boolean(supported && idleSample.locked);
+  const pcIdle = Boolean(
+    pcLocked ||
+    (autoReturnOn && supported && Number(idleSample.idleMs || 0) >= idleThresholdMs)
+  );
+  return { pcLocked, pcIdle };
+}
+
+function shouldCountDeskBridgeTurn(facts) {
+  if (!facts || typeof facts !== 'object') return false;
+  if (!facts.deskChimeEnabled) return false;
+  if (facts.noGuiOrMock) return false;
+  if (!facts.hasGraphicalSession) return false;
+  if (facts.isSubagent || facts.isCanceledOrLimit || facts.isTestCard) return false;
+  if ((Number(facts.stepDurationSec) || 0) < DESK_CHIME_MIN_STEP_SEC) return false;
+  if (facts.livePhoneWait) return false;
+  if (!facts.screenLocked && facts.ideFocused && (Number(facts.idleMs) || 0) < DESK_CHIME_FOCUSED_IDLE_MS) return false;
+  return true;
+}
+
 function readDeskChimeCounter(cfgDir = getConfigDir()) {
   try {
     const f = path.join(cfgDir, 'desk-chime.json');
@@ -1646,11 +1672,14 @@ async function main() {
       livePhoneWait: false
     };
     const canChimeIfUnlocked = shouldDeskChime(baseChimeFacts);
+    const bridgeOfferPending = isBridgeOfferPending(cfg);
+    const canCountBridgeTurn = bridgeOfferPending && shouldCountDeskBridgeTurn(baseChimeFacts);
 
     const hasRelayCreds = Boolean(cfg && cfg.pcToken && cfg.deviceId && cfg.e2eeKey);
     const relayUrl = hasRelayCreds ? resolveTrustedRelayUrl(cfg.relayUrl) : null;
     const autoReturnOn = hasRelayCreds && isAutoReturnEnabled(cfg);
-    const needIdleSample = autoReturnOn || canChimeIfUnlocked || isPreTool;
+    const maybePairedRelay = hasRelayCreds && !(cfg && cfg.pairedKnown === false);
+    const needIdleSample = autoReturnOn || maybePairedRelay || canChimeIfUnlocked || canCountBridgeTurn || isPreTool;
 
     let preSampledIdle = null;
     if (isPreTool) {
@@ -1703,8 +1732,10 @@ async function main() {
     const triggerChimeIfEligible = (livePhoneWait) => {
       if (isPreTool) return;
       const facts = Object.assign({}, baseChimeFacts, { livePhoneWait: Boolean(livePhoneWait) });
-      if (shouldDeskChime(facts)) {
+      if (bridgeOfferPending && shouldCountDeskBridgeTurn(facts)) {
         incrementDeskChimeCounter();
+      }
+      if (shouldDeskChime(facts)) {
         spawnDeskChimeDetached(projectName, topic);
       }
     };
@@ -1721,12 +1752,7 @@ async function main() {
       'Authorization': `Bearer ${cfg.pcToken}`,
       'User-Agent': hookUserAgent
     };
-    const pcIdle = Boolean(
-      (isPreTool && idleSample.locked) ||
-      (autoReturnOn &&
-       idleSample.supported &&
-       (idleSample.locked || idleSample.idleMs >= PC_IDLE_STANDBY_MS))
-    );
+    const { pcLocked, pcIdle } = computeStopIdleFlags({ autoReturnOn, idleSample });
 
     const convKeySuffix = isPreTool ? `${conversationId || 'default'}|pretool` : (conversationId || 'default');
     const convHash = crypto
@@ -1810,6 +1836,7 @@ async function main() {
     const stopReqBody = {
       conversationHash: convHash,
       pcIdle,
+      pcLocked,
       stepDurationSec,
       eventType,
       cardEnvelope,
@@ -2021,6 +2048,9 @@ module.exports = {
   DESK_CHIME_FOCUSED_IDLE_MS,
   PC_START_REQUEST_TIMEOUT_MS,
   shouldDeskChime,
+  isBridgeOfferPending,
+  computeStopIdleFlags,
+  shouldCountDeskBridgeTurn,
   isHostForegroundProcess,
   isDeskChimeEnabled,
   isAnyIdeWindowFocused,
