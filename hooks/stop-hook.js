@@ -155,44 +155,134 @@ function recordTurnStart(input) {
                (Array.isArray(input && input.workspace_roots) && input.workspace_roots[0]) ||
                (input && input.cwd) || '';
     const projectName = ws ? path.basename(ws) : (os.hostname() || 'Project');
+    const sessionId = String((input && (input.session_id || input.conversationId || input.conversation_id)) || '').trim();
+    const startTopic = extractTopic(input, '');
     const dir = getConfigDir();
     fs.mkdirSync(dir, { recursive: true });
     const f = path.join(dir, 'turn-start.json');
     const tmp = `${f}.${process.pid}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify({ ts: Date.now(), projectName }), 'utf8');
+    fs.writeFileSync(tmp, JSON.stringify({ ts: Date.now(), projectName, sessionId, startTopic }), 'utf8');
     fs.renameSync(tmp, f);
   } catch (_) {}
 }
 
-function resolveStepDurationSec(info, projectName, now = Date.now()) {
+function resolveTurnStartMeta(info, projectName, conversationId = '', now = Date.now()) {
   const f = path.join(getConfigDir(), 'turn-start.json');
   const fromTranscript = Number(info && info.stepDurationSec) || 0;
-  if (fromTranscript > 0) {
-    try { if (fs.existsSync(f)) fs.unlinkSync(f); } catch (_) {}
-    return fromTranscript;
-  }
+  let parsed = null;
   try {
-    if (!fs.existsSync(f)) return 0;
-    const parsed = JSON.parse(fs.readFileSync(f, 'utf8'));
-    try { fs.unlinkSync(f); } catch (_) {}
-    if (parsed && parsed.projectName === projectName && Number(parsed.ts) > 0) {
-      const elapsedSec = Math.round((now - Number(parsed.ts)) / 1000);
-      if (elapsedSec >= 0 && elapsedSec <= 43200) return elapsedSec;
+    if (fs.existsSync(f)) {
+      parsed = JSON.parse(fs.readFileSync(f, 'utf8'));
+      try { fs.unlinkSync(f); } catch (_) {}
     }
-  } catch (_) {}
-  return 0;
+  } catch (_) {
+    try { if (fs.existsSync(f)) fs.unlinkSync(f); } catch (__) {}
+  }
+
+  const cleanConv = String(conversationId || '').trim();
+  const sameSession = Boolean(parsed && cleanConv && parsed.sessionId && parsed.sessionId === cleanConv);
+  const sameProject = Boolean(parsed && parsed.projectName === projectName);
+  const startTopic = (sameSession || sameProject) ? String((parsed && parsed.startTopic) || '').trim() : '';
+
+  if (fromTranscript > 0) {
+    return { stepDurationSec: fromTranscript, startTopic };
+  }
+  if ((sameSession || sameProject) && Number(parsed && parsed.ts) > 0) {
+    const elapsedSec = Math.round((now - Number(parsed.ts)) / 1000);
+    if (elapsedSec >= 0 && elapsedSec <= 43200) {
+      return { stepDurationSec: elapsedSec, startTopic };
+    }
+  }
+  return { stepDurationSec: 0, startTopic };
 }
 
-function readStdin() {
+function resolveStepDurationSec(info, projectName, now = Date.now()) {
+  return resolveTurnStartMeta(info, projectName, '', now).stepDurationSec;
+}
+
+const STDIN_IDLE_TIMEOUT_MS = 800;
+const STDIN_HARD_TIMEOUT_MS = 5000;
+const STDIN_MAX_BYTES = 16 * 1024 * 1024;
+
+function readStdin(opts = {}) {
+  const stream = opts.stream || process.stdin;
+  const idleMs = Math.max(50, Number(opts.idleMs) || STDIN_IDLE_TIMEOUT_MS);
+  const hardMs = Math.max(idleMs, Number(opts.hardMs) || STDIN_HARD_TIMEOUT_MS);
+  const maxBytes = Math.max(1024, Number(opts.maxBytes) || STDIN_MAX_BYTES);
+
   return new Promise(resolve => {
-    let data = '';
-    process.stdin.setEncoding('utf8');
-    process.stdin.on('data', chunk => { data += chunk; });
-    process.stdin.on('end', () => {
-      try { resolve(data ? JSON.parse(data) : {}); } catch (_) { resolve({}); }
-    });
-    process.stdin.on('error', () => resolve({}));
-    setTimeout(() => resolve({}), 800);
+    let settled = false;
+    const chunks = [];
+    let totalBytes = 0;
+    let overflowed = false;
+    let idleTimer = null;
+    let hardTimer = null;
+
+    const parseBuffered = () => {
+      if (overflowed || chunks.length === 0) return {};
+      const joined = chunks.join('');
+      try {
+        return joined ? JSON.parse(joined) : {};
+      } catch (_) {
+        return {};
+      }
+    };
+
+    const cleanup = () => {
+      if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
+      if (hardTimer) { clearTimeout(hardTimer); hardTimer = null; }
+      if (stream && typeof stream.removeListener === 'function') {
+        stream.removeListener('data', onData);
+        stream.removeListener('end', onEnd);
+        stream.removeListener('error', onError);
+      }
+      if (stream === process.stdin && typeof stream.pause === 'function') {
+        try { stream.pause(); } catch (_) {}
+      }
+    };
+
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(result && typeof result === 'object' ? result : {});
+    };
+
+    const armIdleTimer = () => {
+      if (idleTimer) clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => finish(parseBuffered()), idleMs);
+      if (idleTimer && typeof idleTimer.unref === 'function') idleTimer.unref();
+    };
+
+    const onData = (chunk) => {
+      const str = typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8');
+      totalBytes += Buffer.byteLength(str, 'utf8');
+      if (totalBytes <= maxBytes) {
+        chunks.push(str);
+      } else {
+        overflowed = true;
+        chunks.length = 0;
+      }
+      armIdleTimer();
+    };
+
+    const onEnd = () => finish(parseBuffered());
+    const onError = () => finish({});
+
+    try {
+      if (typeof stream.setEncoding === 'function') stream.setEncoding('utf8');
+      stream.on('data', onData);
+      stream.on('end', onEnd);
+      stream.on('error', onError);
+      if (typeof stream.resume === 'function') stream.resume();
+    } catch (_) {
+      finish({});
+      return;
+    }
+
+    armIdleTimer();
+    hardTimer = setTimeout(() => finish(parseBuffered()), hardMs);
+    if (hardTimer && typeof hardTimer.unref === 'function') hardTimer.unref();
   });
 }
 
@@ -377,7 +467,7 @@ function evaluatePreToolDecision(verified, toolName) {
 }
 
 function buildHookUserAgent(cfg, fallbackIdeName, platform) {
-  const ver = String((cfg && cfg.extVersion) || '2.0.26').replace(/[^0-9A-Za-z._-]/g, '') || '2.0.26';
+  const ver = String((cfg && cfg.extVersion) || '2.0.27').replace(/[^0-9A-Za-z._-]/g, '') || '2.0.27';
   const app = String((cfg && cfg.ideAppName) || fallbackIdeName || 'IDE').replace(/[();]/g, '').trim() || 'IDE';
   const ed = String((cfg && cfg.edition) || (platform === 'kiro' ? 'kiro' : 'intl')).replace(/[^0-9A-Za-z_-]/g, '') || 'intl';
   const st = (cfg && cfg.store === 'ms') ? 'ms' : 'ovsx';
@@ -431,15 +521,108 @@ function writeStartOutput(platform) {
   }
 }
 
+function deriveAttachmentTopic(input) {
+  if (!input || typeof input !== 'object') return '';
+  const list = Array.isArray(input.attachments) && input.attachments.length > 0
+    ? input.attachments
+    : (Array.isArray(input.images) && input.images.length > 0
+        ? input.images
+        : (Array.isArray(input.files) && input.files.length > 0 ? input.files : null));
+  if (!list || list.length === 0) return '';
+
+  const first = list[0];
+  const count = list.length;
+  const suffix = count > 1 ? ` +${count - 1}` : '';
+
+  let rawName = '';
+  let mimeOrType = '';
+  if (typeof first === 'string') {
+    rawName = /^data:/i.test(first) ? '' : first;
+    mimeOrType = /^data:image\//i.test(first) ? 'image' : '';
+  } else if (first && typeof first === 'object') {
+    rawName = String(first.name || first.filename || first.fileName || first.path || first.uri || '');
+    if (/^data:/i.test(rawName)) rawName = '';
+    mimeOrType = String(first.media_type || first.mimeType || first.mime_type || first.type || '');
+  }
+
+  const cleanBase = rawName
+    ? path.basename(rawName).replace(/[\r\n\t[\]]+/g, ' ').replace(/\s+/g, ' ').trim()
+    : '';
+  const isImage = /^image(\/|$)/i.test(mimeOrType) ||
+    /\.(png|jpe?g|gif|webp|bmp|svg|avif|ico|heic)$/i.test(cleanBase);
+
+  if (cleanBase) {
+    const maxNameChars = Math.max(8, 40 - ('[Attachment: ]'.length + suffix.length));
+    const clippedName = [...cleanBase].length > maxNameChars
+      ? [...cleanBase].slice(0, maxNameChars - 1).join('') + '\u2026'
+      : cleanBase;
+    return `[Attachment: ${clippedName}${suffix}]`;
+  }
+  if (isImage || Array.isArray(input.images)) {
+    return count > 1 ? `[Image attachment x${count}]` : '[Image attachment]';
+  }
+  return count > 1 ? `[Attachment x${count}]` : '[Attachment]';
+}
+
 function extractTopic(input, fallbackSummary) {
   let raw = String((input && (input.lastUserInput || input.prompt)) || '').trim();
   if (raw.startsWith('User replied remotely')) {
     const m = raw.match(/"([\s\S]+?)"\s*\n\nFollow this instruction/);
     raw = m ? m[1] : '';
   }
+  if (!raw) raw = deriveAttachmentTopic(input);
   if (!raw) raw = String(fallbackSummary || '').trim();
   const clean = raw.replace(/\s+/g, ' ').trim();
   return [...clean].slice(0, 40).join('');
+}
+
+const HOOK_LIMIT_TERM_REASONS = new Set([
+  'MAX_TOKEN_BUDGET_EXCEEDED',
+  'QUOTA_EXCEEDED',
+  'RATE_LIMITED',
+  'MODEL_CAPACITY',
+  'RESOURCE_EXHAUSTED'
+]);
+
+const HOOK_ANCHORED_LIMIT_PATTERNS = [
+  /selected model is at capacity/i,
+  /\bmodel_capacity\b/i,
+  /\boverloaded_error\b|temporarily overloaded|api is (?:currently )?overloaded/i,
+  /\b(?:http|status|error|code)[:\s]+529\b/i,
+  /you['\u2019]?ve hit your (?:usage )?limit/i,
+  /\busage limit (?:reached|exceeded)\b/i,
+  /\b5-hour limit\b/i,
+  /\bquota[ _-]?exceeded\b/i,
+  /\bresource_exhausted\b/i,
+  /\binsufficient_quota\b/i,
+  /\brate_limit_error\b/i
+];
+
+function detectHookLimitStop(input, summaryText = '') {
+  const termReason = String((input && input.terminationReason) || '').trim();
+  if (HOOK_LIMIT_TERM_REASONS.has(termReason.toUpperCase())) return true;
+
+  const explicitErrText = String(
+    (input && (typeof input.error === 'string' ? input.error : (input.error && input.error.message))) || ''
+  ).trim();
+  if (explicitErrText) {
+    for (const rx of HOOK_ANCHORED_LIMIT_PATTERNS) {
+      if (rx.test(explicitErrText)) return true;
+    }
+  }
+
+  const hasErrorSignal = Boolean(
+    (input && (input.is_error === true || input.error)) ||
+    /error|failed|limit|capacity|quota|overload/i.test(termReason)
+  );
+  const body = String(summaryText || '').trim();
+  if (!body) return false;
+  if (!hasErrorSignal && body.length > 600) return false;
+
+  for (const rx of HOOK_ANCHORED_LIMIT_PATTERNS) {
+    if (rx.test(body)) return true;
+  }
+  return false;
 }
 
 function writeStopOutput(platform, decision, replyText) {
@@ -1405,8 +1588,7 @@ async function main() {
       !isPreTool && (
         termReason === 'USER_CANCELED' ||
         termReason === 'MAX_INVOCATIONS' ||
-        termReason === 'MAX_FORCED_INVOCATIONS' ||
-        termReason === 'MAX_TOKEN_BUDGET_EXCEEDED'
+        termReason === 'MAX_FORCED_INVOCATIONS'
       )
     ) {
       writeStopOutput(platform, 'stop', null);
@@ -1425,17 +1607,25 @@ async function main() {
                input.cwd || '';
     const projectName = ws ? path.basename(ws) : (os.hostname() || 'Project');
     const preToolInfo = isPreTool ? formatPreToolPreview(input) : null;
-    const stepDurationSec = isPreTool ? 0 : resolveStepDurationSec(info, projectName);
+    const conversationId = input.conversationId || input.conversation_id || input.session_id || '';
+    const turnMeta = isPreTool
+      ? { stepDurationSec: 0, startTopic: '' }
+      : resolveTurnStartMeta(info, projectName, conversationId);
+    const stepDurationSec = turnMeta.stepDurationSec;
     const directText = (typeof input.prompt_response === 'string' && input.prompt_response.trim())
       ? cleanMarkdownForPhone(input.prompt_response)
       : ((typeof input.last_assistant_message === 'string' && input.last_assistant_message.trim())
           ? cleanMarkdownForPhone(input.last_assistant_message)
           : '');
+    const rawCandidateSummary = directText || info.summary || '';
+    const isLimitStop = !isPreTool && detectHookLimitStop(input, rawCandidateSummary);
+    const defaultStopSummary = isLimitStop
+      ? `Agent stopped: usage or model capacity limit reached${termReason ? ` (${termReason})` : ''}.`
+      : 'Step completed.';
     const summary = isPreTool
       ? preToolInfo.summary
-      : (directText || info.summary || 'Step completed.');
-    const conversationId = input.conversationId || input.conversation_id || input.session_id || '';
-    const topic = isPreTool ? preToolInfo.topic : extractTopic(input, summary);
+      : (rawCandidateSummary || defaultStopSummary);
+    const topic = isPreTool ? preToolInfo.topic : extractTopic(input, turnMeta.startTopic || summary);
     const ideName = resolveIdeDisplayName(platform, input);
 
     const deskChimeEnabled = !isPreTool && isDeskChimeEnabled(cfg);
@@ -1447,7 +1637,7 @@ async function main() {
       noGuiOrMock,
       hasGraphicalSession,
       isSubagent: false,
-      isCanceledOrLimit: false,
+      isCanceledOrLimit: isLimitStop,
       isTestCard: Boolean(input.testCard),
       stepDurationSec,
       screenLocked: false,
@@ -1563,7 +1753,7 @@ async function main() {
 
     const eventType = isPreTool
       ? 'pre_tool_use'
-      : (/error|failed|exception/i.test(termReason) ? 'error' : 'ask');
+      : ((isLimitStop || /error|failed|exception/i.test(termReason)) ? 'error' : 'ask');
     const cardSeq = nextOutSeq();
     const pushSeq = nextOutSeq();
 
@@ -1576,6 +1766,9 @@ async function main() {
       eventType,
       createdAt: Date.now()
     };
+    if (isLimitStop) {
+      cardPayload.errorKind = 'limit';
+    }
     if (preToolInfo && preToolInfo.toolName) {
       cardPayload.toolName = preToolInfo.toolName;
     }
@@ -1603,7 +1796,7 @@ async function main() {
     }
 
     const previewBody = summary.replace(/\s+/g, ' ').trim().slice(0, 200);
-    const pushTitlePrefix = isPreTool ? '[Confirm] ' : '';
+    const pushTitlePrefix = isPreTool ? '[Confirm] ' : (isLimitStop ? '[Limit] ' : '');
     const pushEnvelope = await e2ee.encryptJson(
       cfg.e2eeKey,
       {
@@ -1622,6 +1815,10 @@ async function main() {
       cardEnvelope,
       pushEnvelope
     };
+    if (isLimitStop) {
+      stopReqBody.noWait = true;
+      stopReqBody.cardStatus = 'limit_stopped';
+    }
     if (isKiroContext) {
       stopReqBody.edition = (cfg && isKiroEdition(cfg.edition)) ? String(cfg.edition).trim() : 'kiro';
     }
@@ -1643,7 +1840,7 @@ async function main() {
     const stopInit = await res.json();
     let finalDecision = { decision: 'stop', replyText: null };
 
-    if (stopInit && stopInit.decision === 'wait' && stopInit.sid) {
+    if (!isLimitStop && stopInit && stopInit.decision === 'wait' && stopInit.sid) {
       const sid = stopInit.sid;
       const deadline = Date.now() + 259080000;
       const isSilentStandby = Boolean(stopInit.silent);
@@ -1849,5 +2046,11 @@ module.exports = {
   resolveIdeDisplayName,
   recordRemoteContinuation,
   isRecentRemoteContinuation,
+  readStdin,
+  recordTurnStart,
+  resolveTurnStartMeta,
+  resolveStepDurationSec,
+  deriveAttachmentTopic,
+  detectHookLimitStop,
   extractTopic
 };
