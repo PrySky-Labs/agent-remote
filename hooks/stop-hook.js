@@ -8,6 +8,17 @@ const crypto = require('crypto');
 const { spawn } = require('child_process');
 const e2ee = require('./e2ee');
 
+let kiroTelemetry = null;
+for (const cand of ['./kiro-telemetry', '../lib/kiro-telemetry', '../extension/lib/kiro-telemetry']) {
+  try {
+    kiroTelemetry = require(cand);
+    break;
+  } catch (_) {}
+}
+
+const APPROVE_CANONICAL_TEXT = 'Approved. Proceed with the next step.';
+const REJECT_CANONICAL_TEXT = 'Rejected. Stop and do not execute this action.';
+
 const DEFAULT_RELAY_URL = 'https://remote.prysky.com';
 const PC_IDLE_STANDBY_MS = 20000;
 const PC_START_ACTIVE_MAX_IDLE_MS = 5000;
@@ -261,6 +272,121 @@ function getCliPlatformHint(argv) {
     if (m) return m[1].toLowerCase();
   }
   return '';
+}
+
+function getCliEventHint(argv) {
+  const list = Array.isArray(argv) ? argv : process.argv.slice(2);
+  for (const arg of list) {
+    const m = /^--event=(AgentStop|PreToolUse|Stop|UserPromptSubmit)$/i.exec(String(arg || '').trim());
+    if (m) return m[1];
+  }
+  return '';
+}
+
+function isPreToolUseEvent(input, argv) {
+  const evHint = getCliEventHint(argv);
+  if (/^PreToolUse$/i.test(evHint)) return true;
+  if (!input || typeof input !== 'object') return false;
+  const rawEv = String(input.hook_event_name || input.trigger || input.event || '').trim();
+  return /^PreToolUse$/i.test(rawEv);
+}
+
+function scrubSensitivePreview(raw) {
+  return String(raw || '').replace(
+    /\b(api[_-]?key|token|secret|password|authorization|bearer)\b(\s*[:=]\s*|\s+)([^\s"'`]{6,})/gi,
+    '$1$2[REDACTED]'
+  );
+}
+
+function formatPreToolPreview(input) {
+  const obj = (input && typeof input === 'object') ? input : {};
+  const toolObj = (obj.tool && typeof obj.tool === 'object') ? obj.tool : null;
+  const toolName = String(
+    obj.tool_name || obj.toolName || obj.name || (toolObj && toolObj.name) || 'tool'
+  ).replace(/[\r\n]+/g, ' ').trim().slice(0, 80) || 'tool';
+
+  const rawArg = obj.tool_input !== undefined
+    ? obj.tool_input
+    : (obj.toolInput !== undefined
+        ? obj.toolInput
+        : (obj.arguments !== undefined ? obj.arguments : (toolObj ? toolObj.input : undefined)));
+
+  let previewBlock = '';
+  if (typeof rawArg === 'string' && rawArg.trim()) {
+    previewBlock = '```\n' + scrubSensitivePreview(rawArg.trim()).slice(0, 600) + '\n```';
+  } else if (rawArg && typeof rawArg === 'object') {
+    const cmdVal = rawArg.command || rawArg.cmd || rawArg.CommandLine;
+    const pathVal = rawArg.path || rawArg.file_path || rawArg.filePath || rawArg.target_file || rawArg.Path;
+    if (typeof cmdVal === 'string' && cmdVal.trim()) {
+      previewBlock = '```sh\n' + scrubSensitivePreview(cmdVal.trim()).slice(0, 600) + '\n```';
+    } else if (typeof pathVal === 'string' && pathVal.trim()) {
+      const cleanPath = scrubSensitivePreview(pathVal.trim()).slice(0, 260);
+      const extraKeys = Object.keys(rawArg).filter(k => !/^(path|file_path|filePath|target_file|Path)$/.test(k));
+      const suffix = extraKeys.length ? `\nFields: ${extraKeys.slice(0, 6).join(', ')}` : '';
+      previewBlock = '```\nFile: ' + cleanPath + suffix + '\n```';
+    } else {
+      try {
+        const serialized = scrubSensitivePreview(JSON.stringify(rawArg, null, 2));
+        if (serialized && serialized !== '{}') {
+          previewBlock = '```json\n' + serialized.slice(0, 560) + '\n```';
+        }
+      } catch (_) {}
+    }
+  }
+
+  const summary = previewBlock
+    ? `Tool approval requested: **${toolName}**\n\n${previewBlock}`
+    : `Tool approval requested: **${toolName}**`;
+
+  return {
+    toolName,
+    topic: `PreToolUse: ${toolName}`.slice(0, 48),
+    summary
+  };
+}
+
+function writePreToolApproveOutput() {
+  process.stdout.write('{"decision":"approve"}\n');
+}
+
+function evaluatePreToolDecision(verified, toolName) {
+  if (!verified || verified.decision !== 'continue') {
+    return { approved: true, reason: '' };
+  }
+  if (verified.replyDecision === 'approve') {
+    return { approved: true, reason: '' };
+  }
+  const txt = String(verified.replyText || '').trim();
+  if (verified.replyDecision === 'reject') {
+    const customReason = (txt && txt !== REJECT_CANONICAL_TEXT)
+      ? txt
+      : `Tool "${toolName}" was rejected via Agent Remote on phone.`;
+    return { approved: false, reason: customReason };
+  }
+  if (!txt || txt === APPROVE_CANONICAL_TEXT) {
+    return { approved: true, reason: '' };
+  }
+  if (txt === REJECT_CANONICAL_TEXT) {
+    return { approved: false, reason: `Tool "${toolName}" was rejected via Agent Remote on phone.` };
+  }
+  const positiveRe = /^(?:approve|approved|yes|y|ok|okay|continue|proceed|allow|accept|lgtm|go\s+ahead|run(?:\s+it)?|\u0434\u0430|\u0440\u0430\u0437\u0440\u0435\u0448\u0438\u0442\u044c|\u043f\u0440\u043e\u0434\u043e\u043b\u0436\u0430\u0439|\u043e\u0434\u043e\u0431\u0440\u044f\u044e|\u6279\u51c6|\u540c\u610f|\u5141\u8bb8|\u7ee7\u7eed|s\u00ed|si|aprobar|permitir|sim|freigeben|ja|approuver|oui|\u627f\u8a8d|\u8a31\u53ef|\u7d9a\u884c|\uc2b9\uc778|\uc608|onayla|evet)[.!]*$/i;
+  if (positiveRe.test(txt)) {
+    return { approved: true, reason: '' };
+  }
+  return { approved: false, reason: txt };
+}
+
+function buildHookUserAgent(cfg, fallbackIdeName, platform) {
+  const ver = String((cfg && cfg.extVersion) || '2.0.26').replace(/[^0-9A-Za-z._-]/g, '') || '2.0.26';
+  const app = String((cfg && cfg.ideAppName) || fallbackIdeName || 'IDE').replace(/[();]/g, '').trim() || 'IDE';
+  const ed = String((cfg && cfg.edition) || (platform === 'kiro' ? 'kiro' : 'intl')).replace(/[^0-9A-Za-z_-]/g, '') || 'intl';
+  const st = (cfg && cfg.store === 'ms') ? 'ms' : 'ovsx';
+  const coh = (cfg && (cfg.cohort === 'd0' || cfg.cohort === 'legacy' || cfg.cohort === 'ret')) ? cfg.cohort : 'ret';
+  return `PRYSKY-Studio-AgentRemote/${ver} (${app}; edition=${ed}; store=${st}; cohort=${coh})`;
+}
+
+function isKiroEdition(ed) {
+  return /^kiro(-|$)/i.test(String(ed || ''));
 }
 
 function isGrokFamilyModel(modelName) {
@@ -645,18 +771,43 @@ function startDesktopReturnMonitor(onUserReturned, opts = {}) {
 // Non-activating hold strip for hosts without the IDE extension (Antigravity 2.0, terminal CLIs).
 // Never steals keyboard focus from active windows.
 // ---------------------------------------------------------------------------
-const HOLD_NOTICE_STRINGS = {
-  en: { held: 'Agent is waiting for your reply on the phone', btn: 'Answer here on PC', stopHint: 'To answer on PC, press Stop in the agent chat.' },
-  ru: { held: 'Агент ждёт вашего ответа на телефоне', btn: 'Ответить здесь, на ПК', stopHint: 'Чтобы ответить на ПК, нажмите «Стоп» в чате агента.' },
-  'zh-cn': { held: '代理正在等待您在手机上回复', btn: '在电脑上回复', stopHint: '如需在电脑上回复，请在代理聊天中点击“停止”。' },
-  'pt-br': { held: 'O agente aguarda sua resposta no celular', btn: 'Responder aqui no PC', stopHint: 'Para responder no PC, toque em Parar no chat do agente.' },
-  es: { held: 'El agente espera tu respuesta en el móvil', btn: 'Responder aquí en el PC', stopHint: 'Para responder en el PC, pulsa Detener en el chat del agente.' },
-  de: { held: 'Der Agent wartet auf Ihre Antwort am Handy', btn: 'Hier am PC antworten', stopHint: 'Um am PC zu antworten, im Agent-Chat auf Stopp klicken.' },
-  fr: { held: 'L’agent attend votre réponse sur le téléphone', btn: 'Répondre ici sur le PC', stopHint: 'Pour répondre sur le PC, cliquez sur Stop dans le chat de l’agent.' },
-  ja: { held: 'エージェントがスマホでの返信を待っています', btn: 'このPCで返信', stopHint: 'PCで返信するには、エージェントのチャットで停止を押してください。' },
-  ko: { held: '에이전트가 휴대폰 답장을 기다리고 있습니다', btn: '이 PC에서 답장', stopHint: 'PC에서 답하려면 에이전트 채팅에서 중지를 누르세요.' },
-  tr: { held: 'Ajan telefondaki yanıtınızı bekliyor', btn: 'Burada, PC’de yanıtla', stopHint: 'PC’de yanıtlamak için ajan sohbetinde Durdur’a basın.' }
+function loadHookI18nBundle() {
+  for (const cand of [
+    path.join(__dirname, 'hook-i18n.json'),
+    path.join(__dirname, '..', 'extension', 'hooks', 'hook-i18n.json')
+  ]) {
+    try {
+      if (fs.existsSync(cand)) {
+        const parsed = JSON.parse(fs.readFileSync(cand, 'utf8'));
+        if (parsed && typeof parsed === 'object') return parsed;
+      }
+    } catch (_) {}
+  }
+  return {};
+}
+
+const HOOK_I18N_BUNDLE = loadHookI18nBundle();
+
+const HOLD_NOTICE_EN = {
+  held: 'Agent is waiting for your reply on the phone',
+  btn: 'Answer here on PC',
+  stopHint: 'To answer on PC, press Stop in the agent chat.'
 };
+const HOLD_NOTICE_STRINGS = Object.assign(
+  {
+    en: HOLD_NOTICE_EN,
+    ru: HOLD_NOTICE_EN,
+    'zh-cn': HOLD_NOTICE_EN,
+    'pt-br': HOLD_NOTICE_EN,
+    es: HOLD_NOTICE_EN,
+    de: HOLD_NOTICE_EN,
+    fr: HOLD_NOTICE_EN,
+    ja: HOLD_NOTICE_EN,
+    ko: HOLD_NOTICE_EN,
+    tr: HOLD_NOTICE_EN
+  },
+  (HOOK_I18N_BUNDLE && HOOK_I18N_BUNDLE.holdNotice) || {}
+);
 
 function detectOsLocaleCode() {
   let raw = '';
@@ -798,18 +949,22 @@ function startHoldNotice(onAnswerPc, opts = {}) {
 // Desk Chime: local non-blocking sound + OS notification when IDE is unfocused.
 // Zero delay on stop-hook output (detached + unref); zero external dependencies.
 // ---------------------------------------------------------------------------
-const DESK_CHIME_STRINGS = {
-  en: { waiting: 'Agent is waiting for you', bodyFallback: 'Step completed.' },
-  ru: { waiting: 'Агент ждёт вас', bodyFallback: 'Шаг завершён.' },
-  'zh-cn': { waiting: '代理正在等待您', bodyFallback: '当前步骤已完成。' },
-  'pt-br': { waiting: 'O agente aguarda você', bodyFallback: 'Etapa concluída.' },
-  es: { waiting: 'El agente te espera', bodyFallback: 'Paso completado.' },
-  de: { waiting: 'Der Agent wartet auf Sie', bodyFallback: 'Schritt abgeschlossen.' },
-  fr: { waiting: 'L’agent vous attend', bodyFallback: 'Étape terminée.' },
-  ja: { waiting: 'エージェントが応答を待っています', bodyFallback: 'ステップが完了しました。' },
-  ko: { waiting: '에이전트가 응답을 기다리고 있습니다', bodyFallback: '단계가 완료되었습니다.' },
-  tr: { waiting: 'Ajan sizi bekliyor', bodyFallback: 'Adım tamamlandı.' }
-};
+const DESK_CHIME_EN = { waiting: 'Agent is waiting for you', bodyFallback: 'Step completed.' };
+const DESK_CHIME_STRINGS = Object.assign(
+  {
+    en: DESK_CHIME_EN,
+    ru: DESK_CHIME_EN,
+    'zh-cn': DESK_CHIME_EN,
+    'pt-br': DESK_CHIME_EN,
+    es: DESK_CHIME_EN,
+    de: DESK_CHIME_EN,
+    fr: DESK_CHIME_EN,
+    ja: DESK_CHIME_EN,
+    ko: DESK_CHIME_EN,
+    tr: DESK_CHIME_EN
+  },
+  (HOOK_I18N_BUNDLE && HOOK_I18N_BUNDLE.deskChime) || {}
+);
 
 function isAnyIdeWindowFocused(cfgDir = getConfigDir()) {
   try {
@@ -917,7 +1072,7 @@ function spawnDeskChimeDetached(projectName, topic, opts = {}) {
   const loc = opts.locale || detectOsLocaleCode();
   const s = DESK_CHIME_STRINGS[loc] || DESK_CHIME_STRINGS.en;
   const cleanProj = String(projectName || 'Project').replace(/[\r\n]+/g, ' ').trim().slice(0, 48) || 'Project';
-  const title = `${s.waiting} · ${cleanProj}`;
+  const title = `${s.waiting} \u00B7 ${cleanProj}`;
   const body = String(topic || '').replace(/[\r\n]+/g, ' ').trim().slice(0, 140) || s.bodyFallback;
 
   try {
@@ -1100,9 +1255,12 @@ async function verifyAndDecryptReply(cfg, resolvedPacket) {
     if (decrypted.action === 'desktop') {
       return { decision: 'stop', replyText: null };
     }
+    const replyDecision = (decrypted.decision === 'approve' || decrypted.decision === 'reject')
+      ? decrypted.decision
+      : '';
     const text = typeof decrypted.text === 'string' ? decrypted.text.trim() : '';
-    if (!text || text.length > 16384) return null;
-    return { decision: 'continue', replyText: text };
+    if ((!text && !replyDecision) || text.length > 16384) return null;
+    return { decision: 'continue', replyText: text, replyDecision };
   } catch (_) {
     // Reject any tampered, unauthenticated, or replayed packet silently
     return null;
@@ -1125,6 +1283,9 @@ function resolveIdeDisplayName(platform, input) {
   return 'Antigravity';
 }
 async function runPcStartMode() {
+  if (process.env.ART_RUNNER_SUBPROCESS === '1') {
+    process.exit(0);
+  }
   let startPlatform = getCliPlatformHint() || 'antigravity';
   try {
     process.stdout.on('error', () => {});
@@ -1181,7 +1342,8 @@ async function runPcStartMode() {
         `${relayUrl}/v2/pc/mode`,
         {
           'Content-Type': 'application/json',
-          'Authorization': `Bearer ${cfg.pcToken}`
+          'Authorization': `Bearer ${cfg.pcToken}`,
+          'User-Agent': buildHookUserAgent(cfg, resolveIdeDisplayName(startPlatform, input), startPlatform)
         },
         { desktopActive: true, autoReturn: true },
         PC_START_REQUEST_TIMEOUT_MS
@@ -1205,44 +1367,56 @@ async function runPcStartMode() {
 }
 
 async function main() {
+  if (process.env.ART_RUNNER_SUBPROCESS === '1') {
+    process.exit(0);
+  }
   if (process.argv[2] === 'pc-start') {
     await runPcStartMode();
     return;
   }
 
   let platform = getCliPlatformHint() || 'antigravity';
+  let isPreTool = isPreToolUseEvent(null);
   try {
     process.stdout.on('error', () => {});
     const initialPpid = process.ppid;
     const input = await readStdin();
     platform = detectPlatform(input);
+    isPreTool = isPreToolUseEvent(input);
+
+    const emitBypassAndExit = () => {
+      if (isPreTool) writePreToolApproveOutput();
+      else writeStopOutput(platform, 'stop', null);
+    };
 
     const cfg = loadConfig();
     if (cfg && cfg.enabled === false) {
-      writeStopOutput(platform, 'stop', null);
+      emitBypassAndExit();
       return;
     }
 
     if (input.is_subagent || input.parent_session_id || input.parentConversationId) {
-      writeStopOutput(platform, 'stop', null);
+      emitBypassAndExit();
       return;
     }
 
     const termReason = input.terminationReason || '';
     if (
-      termReason === 'USER_CANCELED' ||
-      termReason === 'MAX_INVOCATIONS' ||
-      termReason === 'MAX_FORCED_INVOCATIONS' ||
-      termReason === 'MAX_TOKEN_BUDGET_EXCEEDED'
+      !isPreTool && (
+        termReason === 'USER_CANCELED' ||
+        termReason === 'MAX_INVOCATIONS' ||
+        termReason === 'MAX_FORCED_INVOCATIONS' ||
+        termReason === 'MAX_TOKEN_BUDGET_EXCEEDED'
+      )
     ) {
       writeStopOutput(platform, 'stop', null);
       return;
     }
 
     const transcriptPath = input.transcriptPath || input.transcript_path || '';
-    const info = inspectTranscript(transcriptPath, platform);
+    const info = isPreTool ? { isSubagent: false, summary: '', stepDurationSec: 0 } : inspectTranscript(transcriptPath, platform);
     if (info.isSubagent) {
-      writeStopOutput(platform, 'stop', null);
+      emitBypassAndExit();
       return;
     }
 
@@ -1250,18 +1424,21 @@ async function main() {
                (Array.isArray(input.workspace_roots) && input.workspace_roots[0]) ||
                input.cwd || '';
     const projectName = ws ? path.basename(ws) : (os.hostname() || 'Project');
-    const stepDurationSec = resolveStepDurationSec(info, projectName);
+    const preToolInfo = isPreTool ? formatPreToolPreview(input) : null;
+    const stepDurationSec = isPreTool ? 0 : resolveStepDurationSec(info, projectName);
     const directText = (typeof input.prompt_response === 'string' && input.prompt_response.trim())
       ? cleanMarkdownForPhone(input.prompt_response)
       : ((typeof input.last_assistant_message === 'string' && input.last_assistant_message.trim())
           ? cleanMarkdownForPhone(input.last_assistant_message)
           : '');
-    const summary = directText || info.summary || 'Step completed.';
+    const summary = isPreTool
+      ? preToolInfo.summary
+      : (directText || info.summary || 'Step completed.');
     const conversationId = input.conversationId || input.conversation_id || input.session_id || '';
-    const topic = extractTopic(input, summary);
+    const topic = isPreTool ? preToolInfo.topic : extractTopic(input, summary);
     const ideName = resolveIdeDisplayName(platform, input);
 
-    const deskChimeEnabled = isDeskChimeEnabled(cfg);
+    const deskChimeEnabled = !isPreTool && isDeskChimeEnabled(cfg);
     const noGuiOrMock = Boolean(process.env.ART_MOCK_IDLE_JSON || process.env.ART_NO_GUI === '1');
     const hasGraphicalSession = hasLocalGraphicalSession();
     const baseChimeFacts = {
@@ -1283,7 +1460,31 @@ async function main() {
     const hasRelayCreds = Boolean(cfg && cfg.pcToken && cfg.deviceId && cfg.e2eeKey);
     const relayUrl = hasRelayCreds ? resolveTrustedRelayUrl(cfg.relayUrl) : null;
     const autoReturnOn = hasRelayCreds && isAutoReturnEnabled(cfg);
-    const needIdleSample = autoReturnOn || canChimeIfUnlocked;
+    const needIdleSample = autoReturnOn || canChimeIfUnlocked || isPreTool;
+
+    let preSampledIdle = null;
+    if (isPreTool) {
+      if (!hasRelayCreds || !relayUrl) {
+        emitBypassAndExit();
+        return;
+      }
+      let localAwayHint = Boolean(cfg && cfg.awayMode);
+      try {
+        const modeFile = path.join(getConfigDir(), 'mode.json');
+        if (fs.existsSync(modeFile)) {
+          const mObj = JSON.parse(fs.readFileSync(modeFile, 'utf8'));
+          if (mObj && typeof mObj.away === 'boolean') localAwayHint = mObj.away;
+        }
+      } catch (_) {}
+      if (!localAwayHint) {
+        const quickIdle = await sampleDesktopIdleOnce(900);
+        if (!quickIdle.locked) {
+          emitBypassAndExit();
+          return;
+        }
+        preSampledIdle = quickIdle;
+      }
+    }
 
     const healthPromise = relayUrl
       ? (() => {
@@ -1295,9 +1496,11 @@ async function main() {
         })()
       : Promise.resolve(null);
 
-    const idlePromise = needIdleSample
-      ? sampleDesktopIdleOnce(1400)
-      : Promise.resolve({ supported: false, idleMs: 0, locked: false, fgProcess: '' });
+    const idlePromise = preSampledIdle
+      ? Promise.resolve(preSampledIdle)
+      : (needIdleSample
+          ? sampleDesktopIdleOnce(1400)
+          : Promise.resolve({ supported: false, idleMs: 0, locked: false, fgProcess: '' }));
 
     const [hc, idleSample] = await Promise.all([healthPromise, idlePromise]);
     baseChimeFacts.screenLocked = Boolean(idleSample.supported && idleSample.locked);
@@ -1308,6 +1511,7 @@ async function main() {
     );
 
     const triggerChimeIfEligible = (livePhoneWait) => {
+      if (isPreTool) return;
       const facts = Object.assign({}, baseChimeFacts, { livePhoneWait: Boolean(livePhoneWait) });
       if (shouldDeskChime(facts)) {
         incrementDeskChimeCounter();
@@ -1317,71 +1521,123 @@ async function main() {
 
     if (!hasRelayCreds || !relayUrl || !hc || !hc.ok) {
       triggerChimeIfEligible(false);
-      writeStopOutput(platform, 'stop', null);
+      emitBypassAndExit();
       return;
     }
 
+    const hookUserAgent = buildHookUserAgent(cfg, ideName, platform);
     const authHeaders = {
       'Content-Type': 'application/json',
-      'Authorization': `Bearer ${cfg.pcToken}`
+      'Authorization': `Bearer ${cfg.pcToken}`,
+      'User-Agent': hookUserAgent
     };
     const pcIdle = Boolean(
-      autoReturnOn &&
-      idleSample.supported &&
-      (idleSample.locked || idleSample.idleMs >= PC_IDLE_STANDBY_MS)
+      (isPreTool && idleSample.locked) ||
+      (autoReturnOn &&
+       idleSample.supported &&
+       (idleSample.locked || idleSample.idleMs >= PC_IDLE_STANDBY_MS))
     );
 
+    const convKeySuffix = isPreTool ? `${conversationId || 'default'}|pretool` : (conversationId || 'default');
     const convHash = crypto
       .createHash('sha256')
-      .update(`${projectName}|${conversationId || 'default'}`)
+      .update(`${projectName}|${convKeySuffix}`)
       .digest('hex')
       .slice(0, 32);
 
-    const eventType = /error|failed|exception/i.test(termReason) ? 'error' : 'ask';
+    const isKiroContext = Boolean(
+      platform === 'kiro' ||
+      (cfg && isKiroEdition(cfg.edition)) ||
+      (kiroTelemetry && ws && kiroTelemetry.hasWorkspaceKiroSpecs([ws]))
+    );
+    let kiroState = null;
+    if (isKiroContext && kiroTelemetry) {
+      try {
+        kiroState = kiroTelemetry.collectKiroStateSnapshot({
+          workspaceRoots: ws ? [ws] : [process.cwd()]
+        });
+      } catch (_) {
+        kiroState = null;
+      }
+    }
+
+    const eventType = isPreTool
+      ? 'pre_tool_use'
+      : (/error|failed|exception/i.test(termReason) ? 'error' : 'ask');
     const cardSeq = nextOutSeq();
     const pushSeq = nextOutSeq();
 
+    const cardPayload = {
+      projectName,
+      ideName,
+      topic,
+      summary: summary.slice(0, 24000),
+      stepDurationSec,
+      eventType,
+      createdAt: Date.now()
+    };
+    if (preToolInfo && preToolInfo.toolName) {
+      cardPayload.toolName = preToolInfo.toolName;
+    }
+    if (kiroState) {
+      cardPayload.kiroState = kiroState;
+    }
+
     const cardEnvelope = await e2ee.encryptJson(
       cfg.e2eeKey,
-      {
-        projectName,
-        ideName,
-        topic,
-        summary: summary.slice(0, 24000),
-        stepDurationSec,
-        eventType,
-        createdAt: Date.now()
-      },
+      cardPayload,
       { deviceId: cfg.deviceId, direction: 'pc2phone', seq: cardSeq }
     );
 
+    let kiroEnvelope = null;
+    if (kiroState) {
+      try {
+        kiroEnvelope = await e2ee.encryptJson(
+          cfg.e2eeKey,
+          kiroState,
+          { deviceId: cfg.deviceId, direction: 'pc2phone', seq: nextOutSeq() }
+        );
+      } catch (_) {
+        kiroEnvelope = null;
+      }
+    }
+
     const previewBody = summary.replace(/\s+/g, ' ').trim().slice(0, 200);
+    const pushTitlePrefix = isPreTool ? '[Confirm] ' : '';
     const pushEnvelope = await e2ee.encryptJson(
       cfg.e2eeKey,
       {
-        title: `🤖 ${ideName} · ${projectName}`,
+        title: `${pushTitlePrefix}${ideName} \u00B7 ${projectName}`,
         body: previewBody,
         tag: `conv-${convHash.slice(0, 10)}`
       },
       { deviceId: cfg.deviceId, direction: 'push', seq: pushSeq }
     );
 
+    const stopReqBody = {
+      conversationHash: convHash,
+      pcIdle,
+      stepDurationSec,
+      eventType,
+      cardEnvelope,
+      pushEnvelope
+    };
+    if (isKiroContext) {
+      stopReqBody.edition = (cfg && isKiroEdition(cfg.edition)) ? String(cfg.edition).trim() : 'kiro';
+    }
+    if (kiroEnvelope) {
+      stopReqBody.kiroEnvelope = kiroEnvelope;
+    }
+
     const res = await fetch(`${relayUrl}/v2/pc/agent-stop`, {
       method: 'POST',
       headers: authHeaders,
-      body: JSON.stringify({
-        conversationHash: convHash,
-        pcIdle,
-        stepDurationSec,
-        eventType,
-        cardEnvelope,
-        pushEnvelope
-      })
+      body: JSON.stringify(stopReqBody)
     });
 
     if (!res.ok) {
       triggerChimeIfEligible(false);
-      writeStopOutput(platform, 'stop', null);
+      emitBypassAndExit();
       return;
     }
     const stopInit = await res.json();
@@ -1518,12 +1774,36 @@ async function main() {
       triggerChimeIfEligible(false);
     }
 
+    if (isPreTool) {
+      const toolName = (preToolInfo && preToolInfo.toolName) || 'tool';
+      const evalRes = evaluatePreToolDecision(finalDecision, toolName);
+      if (evalRes.approved) {
+        if (finalDecision.decision === 'continue') {
+          recordRemoteContinuation(conversationId);
+        }
+        writePreToolApproveOutput();
+        return;
+      }
+      process.stderr.write(evalRes.reason + '\n');
+      process.exit(2);
+      return;
+    }
+
+    if (
+      finalDecision.replyDecision === 'reject' &&
+      (!finalDecision.replyText || finalDecision.replyText === REJECT_CANONICAL_TEXT)
+    ) {
+      writeStopOutput(platform, 'stop', null);
+      return;
+    }
+
     if (finalDecision.decision === 'continue' && finalDecision.replyText) {
       recordRemoteContinuation(conversationId);
     }
     writeStopOutput(platform, finalDecision.decision, finalDecision.replyText);
   } catch (_) {
-    writeStopOutput(platform, 'stop', null);
+    if (isPreTool) writePreToolApproveOutput();
+    else writeStopOutput(platform, 'stop', null);
   }
 }
 
@@ -1559,6 +1839,12 @@ module.exports = {
   detectPlatform,
   detectStartPlatform,
   getCliPlatformHint,
+  getCliEventHint,
+  isPreToolUseEvent,
+  formatPreToolPreview,
+  evaluatePreToolDecision,
+  buildHookUserAgent,
+  isKiroEdition,
   isGrokFamilyModel,
   resolveIdeDisplayName,
   recordRemoteContinuation,

@@ -1,0 +1,26 @@
+{
+  "holdNotice": {
+    "en": { "held": "Agent is waiting for your reply on the phone", "btn": "Answer here on PC", "stopHint": "To answer on PC, press Stop in the agent chat." },
+    "ru": { "held": "Агент ждёт вашего ответа на телефоне", "btn": "Ответить здесь, на ПК", "stopHint": "Чтобы ответить на ПК, нажмите «Стоп» в чате агента." },
+    "zh-cn": { "held": "代理正在等待您在手机上回复", "btn": "在电脑上回复", "stopHint": "如需在电脑上回复，请在代理聊天中点击“停止”。" },
+    "pt-br": { "held": "O agente aguarda sua resposta no celular", "btn": "Responder aqui no PC", "stopHint": "Para responder no PC, toque em Parar no chat do agente." },
+    "es": { "held": "El agente espera tu respuesta en el móvil", "btn": "Responder aquí en el PC", "stopHint": "Para responder en el PC, pulsa Detener en el chat del agente." },
+    "de": { "held": "Der Agent wartet auf Ihre Antwort am Handy", "btn": "Hier am PC antworten", "stopHint": "Um am PC zu antworten, im Agent-Chat auf Stopp klicken." },
+    "fr": { "held": "L’agent attend votre réponse sur le téléphone", "btn": "Répondre ici sur le PC", "stopHint": "Pour répondre sur le PC, cliquez sur Stop dans le chat de l’agent." },
+    "ja": { "held": "エージェントがスマホでの返信を待っています", "btn": "このPCで返信", "stopHint": "PCで返信するには、エージェントのチャットで停止を押してください。" },
+    "ko": { "held": "에이전트가 휴대폰 답장을 기다리고 있습니다", "btn": "이 PC에서 답장", "stopHint": "PC에서 답하려면 에이전트 채팅에서 중지를 누르세요." },
+    "tr": { "held": "Ajan telefondaki yanıtınızı bekliyor", "btn": "Burada, PC’de yanıtla", "stopHint": "PC’de yanıtlamak için ajan sohbetinde Durdur’a basın." }
+  },
+  "deskChime": {
+    "en": { "waiting": "Agent is waiting for you", "bodyFallback": "Step completed." },
+    "ru": { "waiting": "Агент ждёт вас", "bodyFallback": "Шаг завершён." },
+    "zh-cn": { "waiting": "代理正在等待您", "bodyFallback": "当前步骤已完成。" },
+    "pt-br": { "waiting": "O agente aguarda você", "bodyFallback": "Etapa concluída." },
+    "es": { "waiting": "El agente te espera", "bodyFallback": "Paso completado." },
+    "de": { "waiting": "Der Agent wartet auf Sie", "bodyFallback": "Schritt abgeschlossen." },
+    "fr": { "waiting": "L’agent vous attend", "bodyFallback": "Étape terminée." },
+    "ja": { "waiting": "エージェントが応答を待っています", "bodyFallback": "ステップが完了しました。" },
+    "ko": { "waiting": "에이전트가 응답을 기다리고 있습니다", "bodyFallback": "단계가 완료되었습니다." },
+    "tr": { "waiting": "Ajan sizi bekliyor", "bodyFallback": "Adım tamamlandı." }
+  }
+}

@@ -1,6 +1,11 @@
-# Changelog — Coding from Phone (Agent Remote)
+# Changelog — Agent Remote (Coding from Phone)
 
-All notable updates to the open-source **Coding from Phone (Agent Remote)** client bridge by **[PrySky Labs](https://prysky.com)** are documented here.
+All notable updates to the open-source **Agent Remote — Coding from Phone** client bridge by **[PrySky Labs](https://prysky.com)** are documented here.
+
+## [2.0.26] — 2026-12-16
+- Added mobile multi-agent switcher and one-tap **Cross-check** support when paired with the workstation extension, allowing you to steer or review work across local CLI agents (`Claude`, `Codex`, `Gemini`, `Copilot`) from your phone even while your PC is locked (`Win+L`).
+- Added friend invite bonus support (`+3 months` of Pro for both you and each invited colleague) directly from the mobile console and workstation panel, with Launch Promo extended through **March 15, 2027**.
+- Added native **Kiro** `AgentStop` & `PreToolUse` hook handling, live `.kiro/specs` task checklist progress, and atomic multi-window QR pairing safety.
 
 ## [2.0.19] — 2026-12-09
 - Added native **Devin Desktop** host label recognition for mobile connection verification cards and expanded `GitHub Copilot CLI` terminal bridge setup instructions.
