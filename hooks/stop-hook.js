@@ -467,7 +467,7 @@ function evaluatePreToolDecision(verified, toolName) {
 }
 
 function buildHookUserAgent(cfg, fallbackIdeName, platform) {
-  const ver = String((cfg && cfg.extVersion) || '2.0.28').replace(/[^0-9A-Za-z._-]/g, '') || '2.0.28';
+  const ver = String((cfg && cfg.extVersion) || '2.0.29').replace(/[^0-9A-Za-z._-]/g, '') || '2.0.29';
   const app = String((cfg && cfg.ideAppName) || fallbackIdeName || 'IDE').replace(/[();]/g, '').trim() || 'IDE';
   const ed = String((cfg && cfg.edition) || (platform === 'kiro' ? 'kiro' : 'intl')).replace(/[^0-9A-Za-z_-]/g, '') || 'intl';
   const st = (cfg && cfg.store === 'ms') ? 'ms' : 'ovsx';
@@ -1149,6 +1149,161 @@ const DESK_CHIME_STRINGS = Object.assign(
   (HOOK_I18N_BUNDLE && HOOK_I18N_BUNDLE.deskChime) || {}
 );
 
+const PUSH_PAGER_EN = {
+  titleAsk: 'Agent awaits reply',
+  titleReady: 'Agent step ready',
+  titleConfirm: 'Confirm action',
+  titleLimit: 'Agent hit a limit',
+  fullReady: 'Full answer ready in console.',
+  limitShort: 'Usage or capacity limit reached.',
+  navHint: 'Tap to read & reply here \u2014 or continue on PC.',
+  qOpen: '"',
+  qClose: '"'
+};
+const PUSH_PAGER_STRINGS = Object.assign(
+  {
+    en: PUSH_PAGER_EN,
+    ru: PUSH_PAGER_EN,
+    'zh-cn': PUSH_PAGER_EN,
+    'pt-br': PUSH_PAGER_EN,
+    es: PUSH_PAGER_EN,
+    de: PUSH_PAGER_EN,
+    fr: PUSH_PAGER_EN,
+    ja: PUSH_PAGER_EN,
+    ko: PUSH_PAGER_EN,
+    tr: PUSH_PAGER_EN
+  },
+  (HOOK_I18N_BUNDLE && HOOK_I18N_BUNDLE.pushPager) || {}
+);
+
+function resolveHookLocale(cfg, fallbackLocale) {
+  if (cfg && typeof cfg.uiLang === 'string') {
+    const u = cfg.uiLang.trim().toLowerCase();
+    if (u && u !== 'auto' && PUSH_PAGER_STRINGS[u]) return u;
+  }
+  if (cfg && typeof cfg.edition === 'string') {
+    const ed = cfg.edition.trim().toLowerCase();
+    if (ed === 'zh-cn' || ed === 'kiro-zh') return 'zh-cn';
+    if (ed === 'ja') return 'ja';
+    if (ed === 'es') return 'es';
+  }
+  const fb = fallbackLocale || detectOsLocaleCode();
+  return PUSH_PAGER_STRINGS[fb] ? fb : 'en';
+}
+
+function clipCodePoints(str, maxLen) {
+  const cps = Array.from(String(str || ''));
+  if (cps.length <= maxLen) return cps.join('');
+  return cps.slice(0, Math.max(1, maxLen - 1)).join('').trimEnd() + '\u2026';
+}
+
+function stripTrailingReplyPromptBoilerplate(text) {
+  return String(text || '')
+    .replace(/\(\s*(?:reply|answer|\u043e\u0442\u0432\u0435\u0442)[^()\n]{0,40}\)\s*$/iu, '')
+    .trim();
+}
+
+function extractFinalQuestionForPush(summary) {
+  if (!summary) return '';
+  let cleaned = String(summary)
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/`[^`\n]+`/g, ' ')
+    .replace(/https?:\/\/\S+/gi, ' ')
+    .replace(/\*\*([^*]+)\*\*/g, '$1')
+    .replace(/\*([^*\n]+)\*/g, '$1');
+
+  const lines = cleaned
+    .split(/\r?\n/)
+    .map(l => l.replace(/^\s*(?:[-*>\u2022]|\d+[.)])\s*/, '').replace(/\s+/g, ' ').trim())
+    .filter(Boolean)
+    .filter(l => !/^[\ud83d\udccc\ud83d\udd04]/u.test(l));
+
+  if (!lines.length) return '';
+
+  const tailJoined = stripTrailingReplyPromptBoilerplate(lines.slice(-4).join('\n'));
+  const tailCps = Array.from(tailJoined);
+  const tailWindow = tailCps.slice(-600).join('');
+
+  let lastQIdx = -1;
+  for (let i = tailWindow.length - 1; i >= 0; i--) {
+    const ch = tailWindow[i];
+    if (ch === '?' || ch === '\uff1f') {
+      lastQIdx = i;
+      break;
+    }
+  }
+  if (lastQIdx < 0) return '';
+
+  const afterQ = Array.from(stripTrailingReplyPromptBoilerplate(tailWindow.slice(lastQIdx + 1)).trim());
+  if (afterQ.length > 140) return '';
+
+  const upToQ = tailWindow.slice(0, lastQIdx + 1);
+  const boundaryRe = /(?:[.!\u3002\uff01]\s+|\n+)(?=[^\s])/g;
+  let startIdx = 0;
+  let m;
+  while ((m = boundaryRe.exec(upToQ)) !== null) {
+    startIdx = m.index + m[0].length;
+  }
+  const candidate = upToQ
+    .slice(startIdx)
+    .replace(/^[\s\u2014\u2013\-:;]+/, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  return Array.from(candidate).length >= 3 ? candidate : '';
+}
+
+function buildCompactPushPayload({
+  summary = '',
+  projectName = 'Project',
+  isPreTool = false,
+  isLimitStop = false,
+  toolName = '',
+  locale = ''
+} = {}) {
+  const loc = (locale && PUSH_PAGER_STRINGS[locale]) ? locale : 'en';
+  const s = PUSH_PAGER_STRINGS[loc] || PUSH_PAGER_EN;
+  const rawProj = String(projectName || 'Project').replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim() || 'Project';
+  const projShort = clipCodePoints(rawProj, 16);
+
+  let title = s.titleReady;
+  let lineA = '';
+
+  if (isPreTool) {
+    title = s.titleConfirm;
+    const cleanTool = String(toolName || 'tool').replace(/\s+/g, ' ').trim() || 'tool';
+    lineA = clipCodePoints(`${projShort}: ${cleanTool}`, 58);
+  } else if (isLimitStop) {
+    title = s.titleLimit;
+    lineA = clipCodePoints(`${projShort}: ${s.limitShort}`, 58);
+  } else {
+    const finalQ = extractFinalQuestionForPush(summary);
+    if (finalQ) {
+      title = s.titleAsk;
+      const qOpen = s.qOpen || '"';
+      const qClose = s.qClose || '"';
+      const maxQ = Math.max(18, 56 - Array.from(projShort).length - Array.from(qOpen).length - Array.from(qClose).length);
+      const qClipped = clipCodePoints(finalQ, maxQ);
+      lineA = `${projShort}: ${qOpen}${qClipped}${qClose}`;
+    } else {
+      title = s.titleReady;
+      const singleLine = String(summary || '')
+        .replace(/```[\s\S]*?```/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+      if (singleLine && Array.from(singleLine).length <= 40) {
+        lineA = clipCodePoints(`${projShort}: ${singleLine}`, 58);
+      } else {
+        lineA = clipCodePoints(`${projShort}: ${s.fullReady}`, 58);
+      }
+    }
+  }
+
+  const safeTitle = clipCodePoints(title, 18);
+  const body = `${lineA}\n${s.navHint}`;
+  return { title: safeTitle, body };
+}
+
 function isAnyIdeWindowFocused(cfgDir = getConfigDir()) {
   try {
     if (!fs.existsSync(cfgDir)) return false;
@@ -1821,13 +1976,19 @@ async function main() {
       }
     }
 
-    const previewBody = summary.replace(/\s+/g, ' ').trim().slice(0, 200);
-    const pushTitlePrefix = isPreTool ? '[Confirm] ' : (isLimitStop ? '[Limit] ' : '');
+    const compactPush = buildCompactPushPayload({
+      summary,
+      projectName,
+      isPreTool,
+      isLimitStop,
+      toolName: preToolInfo && preToolInfo.toolName ? preToolInfo.toolName : '',
+      locale: resolveHookLocale(cfg)
+    });
     const pushEnvelope = await e2ee.encryptJson(
       cfg.e2eeKey,
       {
-        title: `${pushTitlePrefix}${ideName} \u00B7 ${projectName}`,
-        body: previewBody,
+        title: compactPush.title,
+        body: compactPush.body,
         tag: `conv-${convHash.slice(0, 10)}`
       },
       { deviceId: cfg.deviceId, direction: 'push', seq: pushSeq }
@@ -2082,5 +2243,9 @@ module.exports = {
   resolveStepDurationSec,
   deriveAttachmentTopic,
   detectHookLimitStop,
-  extractTopic
+  extractTopic,
+  PUSH_PAGER_STRINGS,
+  resolveHookLocale,
+  extractFinalQuestionForPush,
+  buildCompactPushPayload
 };

@@ -22,5 +22,117 @@
     "ja": { "waiting": "エージェントが応答を待っています", "bodyFallback": "ステップが完了しました。" },
     "ko": { "waiting": "에이전트가 응답을 기다리고 있습니다", "bodyFallback": "단계가 완료되었습니다." },
     "tr": { "waiting": "Ajan sizi bekliyor", "bodyFallback": "Adım tamamlandı." }
+  },
+  "pushPager": {
+    "en": {
+      "titleAsk": "Agent awaits reply",
+      "titleReady": "Agent step ready",
+      "titleConfirm": "Confirm action",
+      "titleLimit": "Agent hit a limit",
+      "fullReady": "Full answer ready in console.",
+      "limitShort": "Usage or capacity limit reached.",
+      "navHint": "Tap to read & reply here — or continue on PC.",
+      "qOpen": "\"",
+      "qClose": "\""
+    },
+    "ru": {
+      "titleAsk": "Агент ждёт ответа",
+      "titleReady": "Шаг агента готов",
+      "titleConfirm": "Нужно разрешение",
+      "titleLimit": "Упор в лимит ИИ",
+      "fullReady": "Полный ответ готов внутри пульта.",
+      "limitShort": "Достигнут лимит квоты или нагрузки.",
+      "navHint": "Нажмите: читать и ответить здесь — или за ПК.",
+      "qOpen": "«",
+      "qClose": "»"
+    },
+    "zh-cn": {
+      "titleAsk": "代理等待您的回复",
+      "titleReady": "代理步骤已完成",
+      "titleConfirm": "需要您的批准",
+      "titleLimit": "已达额度上限",
+      "fullReady": "完整回复已在遥控面板准备就绪。",
+      "limitShort": "代理已达到用量或容量上限。",
+      "navHint": "点击阅读并在此语音/文字回复，或在电脑继续。",
+      "qOpen": "「",
+      "qClose": "」"
+    },
+    "pt-br": {
+      "titleAsk": "Agente aguarda",
+      "titleReady": "Etapa concluída",
+      "titleConfirm": "Confirmar ação",
+      "titleLimit": "Limite atingido",
+      "fullReady": "Resposta completa pronta no painel.",
+      "limitShort": "Limite de uso ou capacidade.",
+      "navHint": "Toque para ler e responder aqui — ou no PC.",
+      "qOpen": "\"",
+      "qClose": "\""
+    },
+    "es": {
+      "titleAsk": "Agente espera",
+      "titleReady": "Paso completado",
+      "titleConfirm": "Confirmar acción",
+      "titleLimit": "Límite alcanzado",
+      "fullReady": "Respuesta completa lista en panel.",
+      "limitShort": "Límite de uso o capacidad.",
+      "navHint": "Pulsa para leer y responder aquí — o en el PC.",
+      "qOpen": "«",
+      "qClose": "»"
+    },
+    "de": {
+      "titleAsk": "Antwort erwartet",
+      "titleReady": "Schritt bereit",
+      "titleConfirm": "Aktion bestätigen",
+      "titleLimit": "Limit erreicht",
+      "fullReady": "Volle Antwort in Konsole bereit.",
+      "limitShort": "Nutzungs- oder Kapazitätslimit.",
+      "navHint": "Tippen zum Lesen & Antworten — oder am PC.",
+      "qOpen": "\"",
+      "qClose": "\""
+    },
+    "fr": {
+      "titleAsk": "Réponse attendue",
+      "titleReady": "Étape terminée",
+      "titleConfirm": "Confirmer action",
+      "titleLimit": "Limite atteinte",
+      "fullReady": "Réponse complète prête ici.",
+      "limitShort": "Limite d’usage ou capacité.",
+      "navHint": "Touchez pour lire et répondre ici — ou sur PC.",
+      "qOpen": "«",
+      "qClose": "»"
+    },
+    "ja": {
+      "titleAsk": "エージェント応答待ち",
+      "titleReady": "ステップ完了",
+      "titleConfirm": "実行の承認待ち",
+      "titleLimit": "上限に達しました",
+      "fullReady": "全文の回答がコンソールに届いています。",
+      "limitShort": "利用枠または容量の上限に達しました。",
+      "navHint": "タップして全文確認・返信（またはPCで続行）",
+      "qOpen": "「",
+      "qClose": "」"
+    },
+    "ko": {
+      "titleAsk": "에이전트 응답 대기",
+      "titleReady": "단계 완료됨",
+      "titleConfirm": "작업 승인 필요",
+      "titleLimit": "한도에 도달함",
+      "fullReady": "전체 답변이 콘솔에 준비되었습니다.",
+      "limitShort": "사용량 또는 용량 한도에 도달했습니다.",
+      "navHint": "탭하여 전문 확인 및 답장 — 또는 PC에서 계속",
+      "qOpen": "\"",
+      "qClose": "\""
+    },
+    "tr": {
+      "titleAsk": "Yanıt bekleniyor",
+      "titleReady": "Adım tamamlandı",
+      "titleConfirm": "Onay gerekiyor",
+      "titleLimit": "Limite ulaşıldı",
+      "fullReady": "Tam yanıt konsolda hazır.",
+      "limitShort": "Kullanım veya kapasite limiti.",
+      "navHint": "Okumak ve yanıtlamak için dokunun — veya PC’de.",
+      "qOpen": "\"",
+      "qClose": "\""
+    }
   }
 }

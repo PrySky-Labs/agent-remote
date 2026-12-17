@@ -2,6 +2,11 @@
 
 All notable updates to the open-source **Agent Remote — Coding from Phone** client bridge by **[PrySky Labs](https://prysky.com)** are documented here.
 
+## [2.0.29] — 2026-12-17
+- Shortened mobile push notification headers to `Agent Remote` (`<= 18` characters across localized UIs) so timestamps on iOS and Android lock screens never truncate the product name.
+- Streamlined mobile push previews on long agent replies to surface the final question plus a direct prompt to read the full response inside the mobile console and reply from phone or desktop.
+- Filtered unlinked or stale browser push registrations automatically so old devices without an active decryption key no longer trigger fallback notifications.
+
 ## [2.0.28] — 2026-12-16
 - Fixed lock-screen (`Win+L`) mobile push alerts so completed agent steps ring on your paired phone automatically whenever your workstation is locked, even if Desktop Mode remained active from an earlier session.
 - Eliminated background desktop turn-counter writes once a smartphone is paired for zero extra disk or hook overhead during daily coding.
