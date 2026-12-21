@@ -3,7 +3,7 @@
   "name": "io.github.PrySky-Labs/agent-remote",
   "title": "Agent Remote",
   "description": "Coding from phone: Zero-knowledge E2EE mobile voice remote, lock-screen push & 15s camera QR.",
-  "version": "2.0.31",
+  "version": "2.0.35",
   "websiteUrl": "https://prysky.com/extensions/agent-remote/",
   "repository": {
     "url": "https://github.com/PrySky-Labs/agent-remote",
@@ -12,9 +12,9 @@
   "packages": [
     {
       "registryType": "mcpb",
-      "identifier": "https://github.com/PrySky-Labs/agent-remote/releases/download/v2.0.31/agent-remote.mcpb",
-      "version": "2.0.31",
-      "fileSha256": "bcc73b63100aee3efba58f7097fb5b164d1a83dff7c25ce8d1bec6ab063dd7f4",
+      "identifier": "https://github.com/PrySky-Labs/agent-remote/releases/download/v2.0.35/agent-remote.mcpb",
+      "version": "2.0.35",
+      "fileSha256": "08a8ef76b64ad556b062e0bc3a80db4ea8b28594ebb973c1ba16e8d1bdd405b7",
       "transport": {
         "type": "stdio"
       }

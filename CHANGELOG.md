@@ -2,6 +2,11 @@
 
 All notable updates to the open-source **Agent Remote — Coding from Phone** client bridge by **[PrySky Labs](https://prysky.com)** are documented here.
 
+## [2.0.35] — 2026-12-21
+- Added **Wake Agent on Locked PC (`Win+L`)** with multi-turn background session continuity and an explicit mobile choice between waking a background CLI/API agent or saving your prompt for the desktop IDE chat.
+- Added **Zero-Knowledge Open Project Folder Picker** on mobile and exclusive multi-window file lock protection (`seq-out.lock`) across concurrent editor windows.
+- Added **Keep-Awake Standby Protection** for locked workstations (`Win+L`) with automatic release after 4 hours of phone inactivity or below 20% battery.
+
 ## [2.0.31] — 2026-12-21
 - Added **Strict E2EE (OS keyboard mic)** voice mode in mobile Remote Settings (`/v2/stt` disabled so audio never touches PrySky servers; speech transcribed via your phone's OS keyboard with only `AES-256-GCM` ciphertext sent over the network).
 - Published independent `SHA-256` client bundle checksums in `BUNDLE_SHA256SUMS.txt` (matching `X-Bundle-SHA256` headers and the mobile Remote Settings footer) plus a 60-second Zero-Knowledge verification checklist.

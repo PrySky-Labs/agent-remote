@@ -47,24 +47,107 @@ function loadConfig() {
   return null;
 }
 
+function isHookPidAlive(pid) {
+  const n = Number(pid);
+  if (!Number.isInteger(n) || n <= 0) return false;
+  if (n === process.pid) return true;
+  try {
+    process.kill(n, 0);
+    return true;
+  } catch (err) {
+    if (err && err.code === 'EPERM') return true;
+    return false;
+  }
+}
+
 function nextOutSeq() {
   const dir = getConfigDir();
   fs.mkdirSync(dir, { recursive: true });
   const seqFile = path.join(dir, 'seq-out.json');
-  let cur = 0;
-  try {
-    if (fs.existsSync(seqFile)) {
-      const parsed = JSON.parse(fs.readFileSync(seqFile, 'utf8'));
-      cur = Number(parsed && parsed.seq) || 0;
+  const lockFile = path.join(dir, 'seq-out.lock');
+  const deadline = Date.now() + 1200;
+  const token = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+  let locked = false;
+
+  while (!locked) {
+    try {
+      const fd = fs.openSync(lockFile, 'wx', 0o600);
+      try {
+        fs.writeSync(fd, JSON.stringify({ pid: process.pid, ts: Date.now(), token }), 0, 'utf8');
+      } finally {
+        fs.closeSync(fd);
+      }
+      locked = true;
+      break;
+    } catch (err) {
+      if (!err || err.code !== 'EEXIST') break;
+      let brokeStale = false;
+      try {
+        const st = fs.statSync(lockFile);
+        let lockPid = 0;
+        let lockTs = Number(st.mtimeMs || 0);
+        try {
+          const parsedLock = JSON.parse(fs.readFileSync(lockFile, 'utf8'));
+          if (parsedLock && typeof parsedLock === 'object') {
+            lockPid = Number(parsedLock.pid) || 0;
+            if (Number(parsedLock.ts) > 0) lockTs = Number(parsedLock.ts);
+          }
+        } catch (_) {}
+        if ((Date.now() - lockTs) > 5000 || (lockPid > 0 && !isHookPidAlive(lockPid))) {
+          try { fs.unlinkSync(lockFile); brokeStale = true; } catch (_) {}
+        }
+      } catch (e2) {
+        if (e2 && e2.code === 'ENOENT') brokeStale = true;
+      }
+      if (brokeStale) continue;
+      if (Date.now() >= deadline) break;
+      try {
+        const sab = new SharedArrayBuffer(4);
+        Atomics.wait(new Int32Array(sab), 0, 0, 6);
+      } catch (_) {}
     }
-  } catch (_) {}
-  const next = cur + 1;
+  }
+
   try {
-    const tmp = `${seqFile}.${process.pid}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify({ seq: next }), { encoding: 'utf8', mode: 0o600 });
-    fs.renameSync(tmp, seqFile);
+    let cur = 0;
+    let curExt = 0;
+    try {
+      if (fs.existsSync(seqFile)) {
+        const parsed = JSON.parse(fs.readFileSync(seqFile, 'utf8'));
+        cur = Number(parsed && parsed.seq) || 0;
+        curExt = Number(parsed && parsed.extSeq) || 0;
+      }
+    } catch (_) {}
+    const next = cur + 1;
+    try {
+      const tmp = `${seqFile}.${process.pid}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify({ seq: next, extSeq: curExt }), { encoding: 'utf8', mode: 0o600 });
+      fs.renameSync(tmp, seqFile);
+    } catch (_) {}
+    return next;
+  } finally {
+    if (locked) {
+      try {
+        const curLock = JSON.parse(fs.readFileSync(lockFile, 'utf8'));
+        if (!curLock || curLock.token === token || curLock.pid === process.pid) {
+          fs.unlinkSync(lockFile);
+        }
+      } catch (_) {
+        try { fs.unlinkSync(lockFile); } catch (_2) {}
+      }
+    }
+  }
+}
+
+function writeAgentTaskPokeFile(queueId) {
+  try {
+    const dir = getConfigDir();
+    fs.mkdirSync(dir, { recursive: true });
+    const pokeFile = path.join(dir, 'agent-task-poke.json');
+    const tmp = `${pokeFile}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify({ queueId: Number(queueId) || 0, ts: Date.now() }), { encoding: 'utf8', mode: 0o600 });
+    fs.renameSync(tmp, pokeFile);
   } catch (_) {}
-  return next;
 }
 
 function loadReplayGuard() {
@@ -1552,6 +1635,10 @@ function waitViaWebSocketV2(relayUrl, deviceId, sid, pcToken, timeoutMs, registe
               if (rawText === 'pong') continue;
               try {
                 const parsed = JSON.parse(rawText);
+                if (parsed && parsed.type === 'agent_task_queued') {
+                  writeAgentTaskPokeFile(parsed.queueId);
+                  continue;
+                }
                 if (parsed && parsed.status === 'done') return done(parsed);
               } catch (_) {}
             } else if (opcode === 0x9) {
