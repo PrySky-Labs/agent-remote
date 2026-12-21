@@ -154,7 +154,9 @@ function recordTurnStart(input) {
     const ws = (Array.isArray(input && input.workspacePaths) && input.workspacePaths[0]) ||
                (Array.isArray(input && input.workspace_roots) && input.workspace_roots[0]) ||
                (input && input.cwd) || '';
-    const projectName = ws ? path.basename(ws) : (os.hostname() || 'Project');
+    const cfg = loadConfig();
+    const fallbackProject = (cfg && typeof cfg.pcLabel === 'string' && cfg.pcLabel.trim()) || 'Workspace';
+    const projectName = ws ? path.basename(ws) : fallbackProject;
     const sessionId = String((input && (input.session_id || input.conversationId || input.conversation_id)) || '').trim();
     const startTopic = extractTopic(input, '');
     const dir = getConfigDir();
@@ -1786,7 +1788,8 @@ async function main() {
     const ws = (Array.isArray(input.workspacePaths) && input.workspacePaths[0]) ||
                (Array.isArray(input.workspace_roots) && input.workspace_roots[0]) ||
                input.cwd || '';
-    const projectName = ws ? path.basename(ws) : (os.hostname() || 'Project');
+    const fallbackProject = (cfg && typeof cfg.pcLabel === 'string' && cfg.pcLabel.trim()) || 'Workspace';
+    const projectName = ws ? path.basename(ws) : fallbackProject;
     const preToolInfo = isPreTool ? formatPreToolPreview(input) : null;
     const conversationId = input.conversationId || input.conversation_id || input.session_id || '';
     const turnMeta = isPreTool
@@ -1960,7 +1963,7 @@ async function main() {
     const cardEnvelope = await e2ee.encryptJson(
       cfg.e2eeKey,
       cardPayload,
-      { deviceId: cfg.deviceId, direction: 'pc2phone', seq: cardSeq }
+      { deviceId: cfg.deviceId, direction: 'pc2phone', seq: cardSeq, senderId: 'hook' }
     );
 
     let kiroEnvelope = null;
@@ -1969,7 +1972,7 @@ async function main() {
         kiroEnvelope = await e2ee.encryptJson(
           cfg.e2eeKey,
           kiroState,
-          { deviceId: cfg.deviceId, direction: 'pc2phone', seq: nextOutSeq() }
+          { deviceId: cfg.deviceId, direction: 'pc2phone', seq: nextOutSeq(), senderId: 'hook' }
         );
       } catch (_) {
         kiroEnvelope = null;
@@ -1991,7 +1994,7 @@ async function main() {
         body: compactPush.body,
         tag: `conv-${convHash.slice(0, 10)}`
       },
-      { deviceId: cfg.deviceId, direction: 'push', seq: pushSeq }
+      { deviceId: cfg.deviceId, direction: 'push', seq: pushSeq, senderId: 'hook' }
     );
 
     const stopReqBody = {

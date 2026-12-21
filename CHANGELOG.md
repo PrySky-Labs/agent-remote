@@ -2,6 +2,11 @@
 
 All notable updates to the open-source **Agent Remote — Coding from Phone** client bridge by **[PrySky Labs](https://prysky.com)** are documented here.
 
+## [2.0.31] — 2026-12-21
+- Added **Strict E2EE (OS keyboard mic)** voice mode in mobile Remote Settings (`/v2/stt` disabled so audio never touches PrySky servers; speech transcribed via your phone's OS keyboard with only `AES-256-GCM` ciphertext sent over the network).
+- Published independent `SHA-256` client bundle checksums in `BUNDLE_SHA256SUMS.txt` (matching `X-Bundle-SHA256` headers and the mobile Remote Settings footer) plus a 60-second Zero-Knowledge verification checklist.
+- Replaced default raw system hostname labels with anonymized `Workstation-xxxx` pseudonyms (customizable via `pcLabel`), separated hook and editor `senderId` sequence streams, and added automatic voice allowance refund on upstream speech service outages.
+
 ## [2.0.29] — 2026-12-17
 - Shortened mobile push notification headers to `Agent Remote` (`<= 18` characters across localized UIs) so timestamps on iOS and Android lock screens never truncate the product name.
 - Streamlined mobile push previews on long agent replies to surface the final question plus a direct prompt to read the full response inside the mobile console and reply from phone or desktop.

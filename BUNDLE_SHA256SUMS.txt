@@ -1,0 +1,8 @@
+# Agent Remote — Public Client Bundle SHA-256 Checksums
+# Verify live against https://remote.prysky.com:
+#   curl -s https://remote.prysky.com/app.js | sha256sum
+#   curl -s https://remote.prysky.com/sw.js | sha256sum
+#   curl -s https://remote.prysky.com/shared/e2ee.js | sha256sum
+a603b3a488505bc66f6fb7c0d6611730fed37ae59f9b92bf92603e279ecc6cb1  app.js
+ff6065f7536843fcd0958a4b84d04f74e4f6a5f8d522aea645e2ffd12aa55555  sw.js
+2e5de5f96ea66c557694b52a1bf83a6bc39b0fe802037d97819b9112e8f56903  shared/e2ee.js
