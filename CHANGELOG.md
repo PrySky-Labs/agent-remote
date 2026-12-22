@@ -2,6 +2,10 @@
 
 All notable updates to the open-source **Agent Remote — Coding from Phone** client bridge by **[PrySky Labs](https://prysky.com)** are documented here.
 
+## [2.0.37] — 2026-12-22
+- Added hot-swap multi-edition coexistence on the same workstation so installing full **Agent Remote** alongside a lightweight browser edition hands over hooks and polling cleanly without restarting the editor.
+- Added audible desktop alert (`desk-chime`) timestamp synchronization across hook sessions and expanded compatibility FAQ for mobile browser workflows across Europe, China, Asia, and `iOS 16.4+`.
+
 ## [2.0.35] — 2026-12-21
 - Added **Wake Agent on Locked PC (`Win+L`)** with multi-turn background session continuity and an explicit mobile choice between waking a background CLI/API agent or saving your prompt for the desktop IDE chat.
 - Added **Zero-Knowledge Open Project Folder Picker** on mobile and exclusive multi-window file lock protection (`seq-out.lock`) across concurrent editor windows.

@@ -1471,20 +1471,41 @@ function shouldCountDeskBridgeTurn(facts) {
 function readDeskChimeCounter(cfgDir = getConfigDir()) {
   try {
     const f = path.join(cfgDir, 'desk-chime.json');
-    if (!fs.existsSync(f)) return { count: 0, lastAt: 0 };
+    if (!fs.existsSync(f)) return { count: 0, lastAt: 0, lastAudibleChimeAt: 0 };
     const parsed = JSON.parse(fs.readFileSync(f, 'utf8'));
     return {
       count: Math.max(0, Number(parsed && parsed.count) || 0),
-      lastAt: Number(parsed && parsed.lastAt) || 0
+      lastAt: Number(parsed && parsed.lastAt) || 0,
+      lastAudibleChimeAt: Number(parsed && parsed.lastAudibleChimeAt) || 0
     };
   } catch (_) {
-    return { count: 0, lastAt: 0 };
+    return { count: 0, lastAt: 0, lastAudibleChimeAt: 0 };
   }
 }
 
 function incrementDeskChimeCounter(cfgDir = getConfigDir(), now = Date.now()) {
   const prev = readDeskChimeCounter(cfgDir);
   const next = { count: prev.count + 1, lastAt: now };
+  if (prev.lastAudibleChimeAt > 0) {
+    next.lastAudibleChimeAt = prev.lastAudibleChimeAt;
+  }
+  try {
+    fs.mkdirSync(cfgDir, { recursive: true });
+    const f = path.join(cfgDir, 'desk-chime.json');
+    const tmp = `${f}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(next) + '\n', 'utf8');
+    fs.renameSync(tmp, f);
+  } catch (_) {}
+  return next;
+}
+
+function recordAudibleDeskChime(cfgDir = getConfigDir(), now = Date.now()) {
+  const prev = readDeskChimeCounter(cfgDir);
+  const next = {
+    count: prev.count,
+    lastAt: prev.lastAt,
+    lastAudibleChimeAt: now
+  };
   try {
     fs.mkdirSync(cfgDir, { recursive: true });
     const f = path.join(cfgDir, 'desk-chime.json');
@@ -1525,8 +1546,11 @@ function spawnDeskChimeDetached(projectName, topic, opts = {}) {
   const body = String(topic || '').replace(/[\r\n]+/g, ' ').trim().slice(0, 140) || s.bodyFallback;
 
   try {
+    const chimeCfgDir = opts.cfgDir || getConfigDir();
+    const chimeTs = Number(opts.now) > 0 ? Number(opts.now) : Date.now();
     if (process.platform === 'win32') {
       launchWinDeskChimeScript(title, body);
+      recordAudibleDeskChime(chimeCfgDir, chimeTs);
       return true;
     }
     if (process.platform === 'darwin') {
@@ -1535,6 +1559,7 @@ function spawnDeskChimeDetached(projectName, topic, opts = {}) {
       const c = spawn('osascript', ['-e', script], { detached: true, stdio: 'ignore' });
       c.on('error', () => {});
       c.unref();
+      recordAudibleDeskChime(chimeCfgDir, chimeTs);
       return true;
     }
     if (process.platform === 'linux') {
@@ -1547,6 +1572,7 @@ function spawnDeskChimeDetached(projectName, topic, opts = {}) {
       });
       c2.on('error', () => {});
       c2.unref();
+      recordAudibleDeskChime(chimeCfgDir, chimeTs);
       return true;
     }
   } catch (_) {}
@@ -2307,6 +2333,7 @@ module.exports = {
   isAnyIdeWindowFocused,
   readDeskChimeCounter,
   incrementDeskChimeCounter,
+  recordAudibleDeskChime,
   launchWinDeskChimeScript,
   spawnDeskChimeDetached,
   sampleDesktopIdleOnce,
