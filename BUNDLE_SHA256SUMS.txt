@@ -3,6 +3,6 @@
 #   curl -s https://remote.prysky.com/app.js | sha256sum
 #   curl -s https://remote.prysky.com/sw.js | sha256sum
 #   curl -s https://remote.prysky.com/shared/e2ee.js | sha256sum
-a45bc8e5a8c73b510899d9121d3f3db37091ad160efe1e7f5d2bd495178b0ef7  app.js
-eebffabe8be16a03c365046f9386cf86d79e59584f99baeca071a146fad64036  sw.js
+876bb864cee13ed7a9242f7df679077e7ebba436dfd111b62c754a565eb49e5c  app.js
+a906bff40df5952e5f6ac56c389972f072dff80f54097004e690fcf7e79c3a82  sw.js
 2e5de5f96ea66c557694b52a1bf83a6bc39b0fe802037d97819b9112e8f56903  shared/e2ee.js
