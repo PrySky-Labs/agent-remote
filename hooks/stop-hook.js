@@ -7,6 +7,7 @@ const https = require('https');
 const crypto = require('crypto');
 const { spawn } = require('child_process');
 const e2ee = require('./e2ee');
+const phoneInbox = require('./phone-inbox');
 
 let kiroTelemetry = null;
 for (const cand of ['./kiro-telemetry', '../lib/kiro-telemetry', '../extension/lib/kiro-telemetry']) {
@@ -551,13 +552,23 @@ function evaluatePreToolDecision(verified, toolName) {
   return { approved: false, reason: txt };
 }
 
-function buildHookUserAgent(cfg, fallbackIdeName, platform) {
-  const ver = String((cfg && cfg.extVersion) || '2.0.29').replace(/[^0-9A-Za-z._-]/g, '') || '2.0.29';
+function resolveRunningHookVersion() {
+  const override = String(process.env.ART_TEST_HOOK_VERSION || '').trim();
+  if (override) return override;
+  return phoneInbox.HOOK_VERSION || '2.0.39';
+}
+
+function buildHookUserAgent(cfg, fallbackIdeName, platform, extraSuffix = '') {
+  const hookVer = resolveRunningHookVersion();
+  const cfgVer = String((cfg && cfg.extVersion) || '').replace(/[^0-9A-Za-z._-]/g, '');
+  const chosenVer = (cfgVer && phoneInbox.compareSemver(cfgVer, hookVer) > 0) ? cfgVer : hookVer;
+  const ver = String(chosenVer || '2.0.39').replace(/[^0-9A-Za-z._-]/g, '') || '2.0.39';
   const app = String((cfg && cfg.ideAppName) || fallbackIdeName || 'IDE').replace(/[();]/g, '').trim() || 'IDE';
   const ed = String((cfg && cfg.edition) || (platform === 'kiro' ? 'kiro' : 'intl')).replace(/[^0-9A-Za-z_-]/g, '') || 'intl';
   const st = (cfg && cfg.store === 'ms') ? 'ms' : 'ovsx';
   const coh = (cfg && (cfg.cohort === 'd0' || cfg.cohort === 'legacy' || cfg.cohort === 'ret')) ? cfg.cohort : 'ret';
-  return `PRYSKY-Studio-AgentRemote/${ver} (${app}; edition=${ed}; store=${st}; cohort=${coh})`;
+  const suffix = extraSuffix ? `; ${String(extraSuffix).replace(/^[;\s]+/, '')}` : '';
+  return `PRYSKY-Studio-AgentRemote/${ver} (${app}; edition=${ed}; store=${st}; cohort=${coh}${suffix})`;
 }
 
 function isKiroEdition(ed) {
@@ -596,14 +607,72 @@ function detectStartPlatform(input, argv) {
   return 'antigravity';
 }
 
-function writeStartOutput(platform) {
-  if (platform === 'gemini-cli') {
-    process.stdout.write('{"decision":"allow"}\n');
-  } else if (platform === 'cursor' || platform === 'claude' || platform === 'codex' || platform === 'grok' || platform === 'kiro') {
-    process.stdout.write('{"continue":true}\n');
-  } else {
-    process.stdout.write('{}\n');
+function writeStartOutput(platform, delivery = null) {
+  if (!delivery || (!delivery.userMarkdown && !delivery.modelContext)) {
+    if (platform === 'gemini-cli') {
+      process.stdout.write('{"decision":"allow"}\n');
+    } else if (platform === 'cursor' || platform === 'claude' || platform === 'codex' || platform === 'grok' || platform === 'kiro') {
+      process.stdout.write('{"continue":true}\n');
+    } else {
+      process.stdout.write('{}\n');
+    }
+    return;
   }
+
+  if (platform === 'gemini-cli') {
+    const out = { decision: 'allow' };
+    if (delivery.userMarkdown) out.systemMessage = delivery.userMarkdown;
+    if (delivery.modelContext) {
+      out.hookSpecificOutput = {
+        hookEventName: 'BeforeAgent',
+        additionalContext: delivery.modelContext
+      };
+    }
+    process.stdout.write(JSON.stringify(out) + '\n');
+    return;
+  }
+
+  if (platform === 'cursor') {
+    const out = { continue: true };
+    if (delivery.userMarkdown) out.systemMessage = delivery.userMarkdown;
+    if (delivery.modelContext) {
+      out.additional_context = delivery.modelContext;
+      out.hookSpecificOutput = {
+        hookEventName: 'beforeSubmitPrompt',
+        additionalContext: delivery.modelContext
+      };
+    }
+    process.stdout.write(JSON.stringify(out) + '\n');
+    return;
+  }
+
+  if (platform === 'claude' || platform === 'codex' || platform === 'grok' || platform === 'kiro') {
+    const out = { continue: true };
+    if (delivery.userMarkdown) out.systemMessage = delivery.userMarkdown;
+    if (delivery.modelContext) {
+      out.hookSpecificOutput = {
+        hookEventName: 'UserPromptSubmit',
+        additionalContext: delivery.modelContext
+      };
+    }
+    process.stdout.write(JSON.stringify(out) + '\n');
+    return;
+  }
+
+  const stepObj = {
+    systemMessage: {
+      systemMessage: delivery.modelContext || ''
+    }
+  };
+  if (delivery.userMarkdown) {
+    stepObj.systemMessage.metadata = {
+      user_markdown: delivery.userMarkdown
+    };
+  }
+  process.stdout.write(JSON.stringify({
+    injectSteps: [stepObj],
+    terminationBehavior: ''
+  }) + '\n');
 }
 
 function deriveAttachmentTopic(input) {
@@ -1693,23 +1762,71 @@ function waitViaWebSocketV2(relayUrl, deviceId, sid, pcToken, timeoutMs, registe
   });
 }
 
+function nativeHttpJsonRequest(method, urlStr, headers = {}, bodyStr = null, timeoutMs = 1500) {
+  return new Promise(resolve => {
+    let settled = false;
+    let req = null;
+    const finish = val => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(val);
+    };
+    const timer = setTimeout(() => {
+      if (req) {
+        try { req.destroy(); } catch (_) {}
+      }
+      finish({ ok: false, status: 0, data: null, networkError: true });
+    }, Math.max(100, timeoutMs));
+
+    try {
+      const u = new URL(urlStr);
+      const mod = u.protocol === 'https:' ? https : http;
+      const reqHeaders = Object.assign({}, headers);
+      if (bodyStr !== null) {
+        reqHeaders['Content-Length'] = String(Buffer.byteLength(bodyStr, 'utf8'));
+      }
+      req = mod.request({
+        hostname: u.hostname,
+        port: u.port || (mod === https ? 443 : 80),
+        path: u.pathname + u.search,
+        method,
+        headers: reqHeaders
+      }, res => {
+        const status = Number(res.statusCode) || 0;
+        const ok = status >= 200 && status < 300;
+        const chunks = [];
+        let total = 0;
+        res.on('data', c => {
+          const b = Buffer.isBuffer(c) ? c : Buffer.from(String(c));
+          total += b.length;
+          if (total <= 524288) chunks.push(b);
+        });
+        res.on('end', () => {
+          let data = null;
+          if (ok && chunks.length > 0 && total <= 524288) {
+            try { data = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch (_) { data = null; }
+          }
+          finish({ ok, status, data, networkError: false });
+        });
+        res.on('error', () => finish({ ok: false, status, data: null, networkError: true }));
+      });
+      req.on('error', () => finish({ ok: false, status: 0, data: null, networkError: true }));
+      if (bodyStr !== null) req.write(bodyStr);
+      req.end();
+    } catch (_) {
+      finish({ ok: false, status: 0, data: null, networkError: true });
+    }
+  });
+}
+
+async function getJsonBoundedWithStatus(url, headers, timeoutMs = 1300) {
+  return nativeHttpJsonRequest('GET', url, headers, null, timeoutMs);
+}
+
 async function postJsonBounded(url, headers, bodyObj, timeoutMs = 2500) {
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
-  try {
-    const res = await fetch(url, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(bodyObj),
-      signal: ctrl.signal
-    });
-    if (!res.ok) return null;
-    return await res.json().catch(() => null);
-  } catch (_) {
-    return null;
-  } finally {
-    clearTimeout(timer);
-  }
+  const res = await nativeHttpJsonRequest('POST', url, headers, JSON.stringify(bodyObj), timeoutMs);
+  return res.ok ? res.data : null;
 }
 
 async function verifyAndDecryptReply(cfg, resolvedPacket) {
@@ -1761,6 +1878,66 @@ function resolveIdeDisplayName(platform, input) {
   }
   return 'Antigravity';
 }
+async function decryptQueuedStreetItems(cfg, rawItems, now = Date.now()) {
+  const out = [];
+  for (const it of rawItems) {
+    const qid = Number(it && it.queueId) || 0;
+    if (qid <= 0) continue;
+    const sentAt = Number(it.createdAt) || now;
+    const senderId = String(it.senderId || it.phoneId || '');
+    if (!cfg || !cfg.e2eeKey || !cfg.deviceId || !it.envelope) {
+      out.push({
+        queueId: qid,
+        sentAt,
+        claimedAt: now,
+        text: '',
+        decryptError: true,
+        senderId,
+        rawEnvelope: it ? it.envelope : null
+      });
+      continue;
+    }
+    try {
+      const p = await e2ee.decryptJson(cfg.e2eeKey, it.envelope, {
+        deviceId: cfg.deviceId,
+        expectedDirection: 'phone2pc',
+        expectedSenderId: senderId || undefined
+      });
+      const text = (p && p.action === 'continue' && typeof p.text === 'string') ? p.text.trim() : '';
+      if (!text || text.length > 16384) {
+        out.push({
+          queueId: qid,
+          sentAt,
+          claimedAt: now,
+          text: '',
+          decryptError: true,
+          senderId,
+          rawEnvelope: it.envelope
+        });
+      } else {
+        out.push({
+          queueId: qid,
+          sentAt,
+          claimedAt: now,
+          text,
+          decryptError: false
+        });
+      }
+    } catch (_) {
+      out.push({
+        queueId: qid,
+        sentAt,
+        claimedAt: now,
+        text: '',
+        decryptError: true,
+        senderId,
+        rawEnvelope: it.envelope
+      });
+    }
+  }
+  return out;
+}
+
 async function runPcStartMode() {
   if (process.env.ART_RUNNER_SUBPROCESS === '1') {
     process.exit(0);
@@ -1768,9 +1945,14 @@ async function runPcStartMode() {
   let startPlatform = getCliPlatformHint() || 'antigravity';
   try {
     process.stdout.on('error', () => {});
+    const startedAt = Date.now();
+    const TOTAL_BUDGET_MS = 1900;
+    const remainingBudget = (floorMs = 200) => Math.max(floorMs, TOTAL_BUDGET_MS - (Date.now() - startedAt));
+
     const input = await readStdin();
     startPlatform = detectStartPlatform(input);
 
+    const cfgDir = getConfigDir();
     const cfg = loadConfig();
     if (cfg && cfg.enabled === false) {
       writeStartOutput(startPlatform);
@@ -1790,12 +1972,13 @@ async function runPcStartMode() {
     recordTurnStart(input);
 
     const token = cfg && (cfg.pcToken || cfg.deviceToken);
-    if (!cfg || !token || !isAutoReturnEnabled(cfg)) {
+    if (!cfg || !token) {
       writeStartOutput(startPlatform);
       return;
     }
 
-    if (typeof input.prompt === 'string' && input.prompt.includes('User replied remotely')) {
+    const rawPromptText = String((input && (input.prompt || input.lastUserInput)) || '');
+    if (rawPromptText.includes('User replied remotely')) {
       writeStartOutput(startPlatform);
       return;
     }
@@ -1805,29 +1988,102 @@ async function runPcStartMode() {
       return;
     }
 
-    const sample = await sampleDesktopIdleOnce(1200);
+    const relayUrl = resolveTrustedRelayUrl(cfg.relayUrl);
+    const ideDisplayName = resolveIdeDisplayName(startPlatform, input);
+    const claimedEnv = phoneInbox.resolveClaimedEnvKey(startPlatform, input);
+    const baseUa = buildHookUserAgent(cfg, ideDisplayName, startPlatform);
+
+    // Run desktop idle check and read-only /v2/pc/state peek in parallel so empty-queue turns add ~0ms network delay
+    const statePromise = (cfg.pcToken && relayUrl)
+      ? getJsonBoundedWithStatus(
+          `${relayUrl}/v2/pc/state?lite=1`,
+          {
+            'Authorization': `Bearer ${cfg.pcToken}`,
+            'User-Agent': baseUa
+          },
+          Math.min(1250, remainingBudget(250))
+        )
+      : Promise.resolve(null);
+
+    const sample = await sampleDesktopIdleOnce(1100);
     if (sample.supported && (sample.locked || sample.idleMs >= PC_START_ACTIVE_MAX_IDLE_MS)) {
       writeStartOutput(startPlatform);
       return;
     }
 
-    const relayUrl = resolveTrustedRelayUrl(cfg.relayUrl);
-    if (!relayUrl) {
-      writeStartOutput(startPlatform);
-      return;
-    }
-    if (cfg.pcToken) {
-      await postJsonBounded(
-        `${relayUrl}/v2/pc/mode`,
-        {
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${cfg.pcToken}`,
-          'User-Agent': buildHookUserAgent(cfg, resolveIdeDisplayName(startPlatform, input), startPlatform)
-        },
-        { desktopActive: true, autoReturn: true },
-        PC_START_REQUEST_TIMEOUT_MS
-      );
-    } else {
+    const autoReturnOn = isAutoReturnEnabled(cfg);
+    let primaryItems = [];
+    let serverVersionHint = '';
+    let networkFailed = false;
+
+    if (cfg.pcToken && relayUrl) {
+      const stRes = await statePromise;
+      const stData = stRes && stRes.ok ? stRes.data : null;
+      networkFailed = Boolean(stRes && (stRes.networkError || stRes.status >= 500));
+      if (stData && typeof stData.serverVersion === 'string') {
+        serverVersionHint = stData.serverVersion;
+      }
+
+      const hasQueuedOnServer = stData
+        ? (Number(stData.pendingPromptsCount || 0) > 0 || Boolean(stData.pendingPrompt))
+        : Boolean(stRes && stRes.status === 404);
+
+      // Step 1 (strictly BEFORE /v2/pc/mode): atomically dequeue up to 5 queued street messages
+      if (!networkFailed && hasQueuedOnServer && (TOTAL_BUDGET_MS - (Date.now() - startedAt)) > 150) {
+        const topCreatedAt = Number(stData && stData.pendingPrompt && stData.pendingPrompt.createdAt) || 0;
+        const waited30m = topCreatedAt > 0 && (Date.now() - topCreatedAt) >= 30 * 60 * 1000;
+        const claimUa = buildHookUserAgent(
+          cfg,
+          ideDisplayName,
+          startPlatform,
+          `claimed_env=${claimedEnv}${waited30m ? '; waited30m=1' : ''}`
+        );
+        const deqRes = await postJsonBounded(
+          `${relayUrl}/v2/pc/dequeue-prompt`,
+          {
+            'Content-Type': 'application/json',
+            'Authorization': `Bearer ${cfg.pcToken}`,
+            'User-Agent': claimUa
+          },
+          { maxItems: 5, claimedEnv },
+          remainingBudget(250)
+        );
+        if (deqRes && deqRes.ok) {
+          const rawList = Array.isArray(deqRes.items)
+            ? deqRes.items
+            : (deqRes.dequeued !== false && deqRes.queueId ? [deqRes] : []);
+          if (rawList.length > 0) {
+            const nowClaim = Date.now();
+            const decryptedList = await decryptQueuedStreetItems(cfg, rawList, nowClaim);
+            primaryItems = phoneInbox.appendClaimedItems(cfgDir, decryptedList, {
+              claimedEnv,
+              claimedEnvLabel: ideDisplayName,
+              now: nowClaim
+            });
+          }
+        }
+      }
+
+      // Step 2 (strictly AFTER dequeue): switch awayMode back to Desktop if needed and autoReturn is enabled
+      const needsModeSwitch = primaryItems.length > 0 ||
+        !stData ||
+        Boolean(stData.awayMode) ||
+        Boolean(stData.heldWait) ||
+        Boolean(stData.hasActiveWait);
+
+      if (!networkFailed && autoReturnOn && needsModeSwitch && (TOTAL_BUDGET_MS - (Date.now() - startedAt)) > 120) {
+        await postJsonBounded(
+          `${relayUrl}/v2/pc/mode`,
+          {
+            'Content-Type': 'application/json',
+            'Authorization': `Bearer ${cfg.pcToken}`,
+            'User-Agent': baseUa
+          },
+          { desktopActive: true, autoReturn: true },
+          remainingBudget(200)
+        );
+      }
+    } else if (!cfg.pcToken && cfg.deviceToken && relayUrl && autoReturnOn) {
       await postJsonBounded(
         `${relayUrl}/api/device/desktop-active`,
         {
@@ -1835,11 +2091,32 @@ async function runPcStartMode() {
           'Authorization': `Bearer ${cfg.deviceToken}`
         },
         { turnOffAway: true },
-        PC_START_REQUEST_TIMEOUT_MS
+        Math.min(PC_START_REQUEST_TIMEOUT_MS, remainingBudget(250))
       );
     }
 
-    writeStartOutput(startPlatform);
+    const nowDelivery = Date.now();
+    const copyItems = phoneInbox.consumeUnseenCopiesForEnv(cfgDir, claimedEnv, nowDelivery);
+    const versionNotice = (!networkFailed && cfg.pcToken && relayUrl && (TOTAL_BUDGET_MS - (Date.now() - startedAt)) > 150)
+      ? await phoneInbox.checkHookVersionOncePer24h({
+          cfgDir,
+          relayUrl,
+          currentVersion: resolveRunningHookVersion(),
+          serverVersionHint,
+          now: nowDelivery
+        })
+      : null;
+
+    const delivery = phoneInbox.buildDeliveryPayload({
+      primaryItems,
+      copyItems,
+      versionNotice,
+      locale: resolveHookLocale(cfg),
+      i18nBundle: HOOK_I18N_BUNDLE,
+      now: nowDelivery
+    });
+
+    writeStartOutput(startPlatform, delivery);
   } catch (_) {
     writeStartOutput(startPlatform);
   }
@@ -2364,5 +2641,8 @@ module.exports = {
   PUSH_PAGER_STRINGS,
   resolveHookLocale,
   extractFinalQuestionForPush,
-  buildCompactPushPayload
+  buildCompactPushPayload,
+  resolveRunningHookVersion,
+  decryptQueuedStreetItems,
+  phoneInbox
 };
