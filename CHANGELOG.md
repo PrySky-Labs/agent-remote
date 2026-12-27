@@ -2,6 +2,11 @@
 
 All notable updates to the open-source **Agent Remote — Coding from Phone** client bridge by **[PrySky Labs](https://prysky.com)** are documented here.
 
+## [2.0.40] — 2026-12-26
+- Added **Autonomous Background Receiver** (optional consent checkbox during QR pairing, with one-click **Turn Off** anytime): receives and executes encrypted mobile coding tasks even when all code editor windows are closed (`Google Antigravity CLI`, `Claude Code`, `OpenAI Codex`, `Gemini CLI`, `OpenCode`, `GitHub Copilot CLI`, or local `Ollama`), preventing unintended double-execution when you return to your PC.
+- Added **Instant Workstation Sleep & Power Status** in the mobile console with a 72-hour offline queue, a built-in **Remote Wake & Cold-Start Guide**, and indefinite AC-power sleep hold (`Keep-Awake` auto-releases on battery below `20%` or after `4 hours` of phone inactivity).
+- Added **Copy Pairing Link** on the QR card and `agent-remote pair --print-url` for 20-second single-phone pairing over remote desktop or SSH, shared recent project folder discovery across all coding environments, and mobile `Approve / Reject` confirmation forwarding during background runs.
+
 ## [2.0.39] — 2026-12-26
 - Added **Universal Cross-Environment Return Delivery**: messages sent from your paired phone while away now deliver automatically with exact timestamps into whichever coding environment you return to first (`Antigravity 2.0+`, classic code editors, `Claude Code`, `Cursor`, `Kiro`, `Codex CLI`, `Gemini CLI`, or `Grok Build`), even when your code editor was closed.
 - Added **72-Hour Cross-Environment Full Copies**: opening another coding environment on the same workstation shows a full timestamped copy of phone messages already opened elsewhere with an explicit **Already opened — run again?** note.

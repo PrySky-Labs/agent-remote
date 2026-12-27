@@ -17,8 +17,12 @@
 
 const fs = require('fs');
 const path = require('path');
+let reactivationLedger = null;
+try {
+  reactivationLedger = require('./reactivation-ledger');
+} catch (_) {}
 
-const HOOK_VERSION = '2.0.39';
+const HOOK_VERSION = '2.0.40';
 const INBOX_RETENTION_MS = 72 * 60 * 60 * 1000;
 const INBOX_MAX_ITEMS = 200;
 const UNDECRYPTED_MAX_ITEMS = 50;
@@ -33,6 +37,7 @@ const PHONE_INBOX_EN = {
   minAgo: '{n}m ago',
   hrAgo: '{n}h ago',
   alreadyOpened: 'Already opened in {env} \u00b7 {time} \u2014 run again?',
+  alreadyExecutedBg: 'Already executed in the background by Agent Remote \u00b7 {time} \u2014 do not run again unless explicitly requested.',
   decryptFailed: 'Could not decrypt message \u2014 open it on your phone.',
   hookOutdated: 'Agent Remote outdated ({cur} \u2192 {latest}): open your IDE once or run: {cmd}'
 };
@@ -166,17 +171,25 @@ function resolveClaimedEnvKey(platform, input) {
   return 'antigravity-app';
 }
 
+const ENV_DISPLAY_NAMES = {
+  'antigravity-app': 'Antigravity',
+  'antigravity-cli': 'Antigravity CLI',
+  'away_watcher': 'Agent Remote Background',
+  'away-watcher': 'Agent Remote Background',
+  'claude-cli': 'Claude Code',
+  'cursor': 'Cursor',
+  'kiro': 'Kiro',
+  'codex': 'Codex CLI',
+  'gemini-cli': 'Gemini CLI',
+  'grok': 'Grok Build'
+};
+
 function resolveEnvDisplayLabel(envKey, explicitLabel = '') {
   const trimmed = String(explicitLabel || '').trim();
   const key = sanitizeEnvKey(envKey);
-  if (key === 'antigravity-app') return 'Antigravity';
-  if (key === 'antigravity-cli') return 'Antigravity CLI';
-  if (key === 'claude-cli') return 'Claude Code';
-  if (key === 'cursor') return 'Cursor';
-  if (key === 'kiro') return 'Kiro';
-  if (key === 'codex') return 'Codex CLI';
-  if (key === 'gemini-cli') return 'Gemini CLI';
-  if (key === 'grok') return 'Grok Build';
+  if (Object.prototype.hasOwnProperty.call(ENV_DISPLAY_NAMES, key)) {
+    return ENV_DISPLAY_NAMES[key];
+  }
   if (key === 'ide') return trimmed || 'IDE';
   return trimmed || 'Antigravity';
 }
@@ -213,6 +226,10 @@ function readInboxEntriesUnlocked(cfgDir, now = Date.now()) {
       const qid = Number(obj.queueId) || 0;
       const sentAt = Number(obj.sentAt) || Number(obj.claimedAt) || 0;
       if (qid <= 0 || sentAt < cutoff) continue;
+      const rawBgStatus = String(obj.bgStatus || '').trim().toLowerCase();
+      const bgStatus = (rawBgStatus === 'running' || rawBgStatus === 'done' || rawBgStatus === 'error')
+        ? rawBgStatus
+        : '';
       out.push({
         queueId: qid,
         sentAt,
@@ -221,7 +238,9 @@ function readInboxEntriesUnlocked(cfgDir, now = Date.now()) {
         claimedEnvLabel: String(obj.claimedEnvLabel || resolveEnvDisplayLabel(obj.claimedEnv)),
         text: typeof obj.text === 'string' ? obj.text : String(obj.preview || ''),
         preview: typeof obj.preview === 'string' ? obj.preview : String(obj.text || '').slice(0, 200),
-        decryptError: Boolean(obj.decryptError)
+        decryptError: Boolean(obj.decryptError),
+        alreadyExecutedInBackground: Boolean(obj.alreadyExecutedInBackground),
+        bgStatus
       });
     } catch (_) {}
   }
@@ -282,7 +301,8 @@ function appendUndecryptedBackupUnlocked(cfgDir, backupItems, now = Date.now()) 
         if (!ln.trim()) continue;
         try {
           const o = JSON.parse(ln);
-          if (o && Number(o.claimedAt || 0) >= cutoff) existing.push(o);
+          const recTs = Number((o && (o.claimedAt || o.failedAt || o.createdAt)) || 0);
+          if (o && recTs >= cutoff) existing.push(o);
         } catch (_) {}
       }
     } catch (_) {}
@@ -325,6 +345,9 @@ function appendClaimedItems(cfgDir, rawItems, opts = {}) {
       const preview = decryptError
         ? ''
         : fullText.replace(/\s+/g, ' ').trim().slice(0, 200);
+      const alreadyBg = Boolean(item.alreadyExecutedInBackground || opts.alreadyExecutedInBackground);
+      const rawBgSt = String(item.bgStatus || opts.bgStatus || (alreadyBg ? 'done' : '')).trim().toLowerCase();
+      const bgStatus = (rawBgSt === 'running' || rawBgSt === 'done' || rawBgSt === 'error') ? rawBgSt : '';
       const rec = {
         queueId: qid,
         sentAt,
@@ -335,18 +358,24 @@ function appendClaimedItems(cfgDir, rawItems, opts = {}) {
         preview,
         decryptError
       };
+      if (alreadyBg) rec.alreadyExecutedInBackground = true;
+      if (bgStatus) rec.bgStatus = bgStatus;
       entries.push(rec);
       byId.set(qid, rec);
       added.push(rec);
       if (decryptError && item.rawEnvelope) {
-        undecryptedBackups.push({
+        const bkp = {
           queueId: qid,
           sentAt,
+          createdAt: sentAt,
           claimedAt,
+          failedAt: Number(item.failedAt) || claimedAt,
           claimedEnv,
           senderId: String(item.senderId || ''),
           envelope: item.rawEnvelope
-        });
+        };
+        if (item.lane) bkp.lane = String(item.lane);
+        undecryptedBackups.push(bkp);
       }
     }
 
@@ -362,7 +391,38 @@ function appendClaimedItems(cfgDir, rawItems, opts = {}) {
     for (const rec of added) seen.add(rec.queueId);
     writeCursorUnlocked(cfgDir, claimedEnv, seen, activeIds, now);
 
+    if (added.length > 0 && reactivationLedger && typeof reactivationLedger.markFirstMobileCommand === 'function') {
+      reactivationLedger.markFirstMobileCommand(cfgDir, now);
+    }
+
     return added;
+  });
+}
+
+function updateClaimedItemStatus(cfgDir, queueId, patch = {}, now = Date.now()) {
+  const qid = Number(queueId) || 0;
+  if (!cfgDir || qid <= 0) return false;
+  return withInboxLock(cfgDir, () => {
+    const entries = readInboxEntriesUnlocked(cfgDir, now);
+    let updated = false;
+    for (const e of entries) {
+      if (e.queueId === qid) {
+        if (typeof patch.alreadyExecutedInBackground === 'boolean') {
+          e.alreadyExecutedInBackground = patch.alreadyExecutedInBackground;
+        }
+        if (typeof patch.bgStatus === 'string') {
+          const st = patch.bgStatus.trim().toLowerCase();
+          if (st === 'running' || st === 'done' || st === 'error') {
+            e.bgStatus = st;
+          }
+        }
+        updated = true;
+      }
+    }
+    if (updated) {
+      writeInboxEntriesUnlocked(cfgDir, entries);
+    }
+    return updated;
   });
 }
 
@@ -526,7 +586,8 @@ function buildDeliveryPayload(opts = {}) {
   const primaryItems = Array.isArray(opts.primaryItems) ? opts.primaryItems : [];
   const copyItems = Array.isArray(opts.copyItems) ? opts.copyItems : [];
   const versionNotice = opts.versionNotice || null;
-  if (primaryItems.length === 0 && copyItems.length === 0 && !versionNotice) {
+  const extraUserMarkdown = typeof opts.extraUserMarkdown === 'string' ? opts.extraUserMarkdown.trim() : '';
+  if (primaryItems.length === 0 && copyItems.length === 0 && !versionNotice && !extraUserMarkdown) {
     return null;
   }
 
@@ -573,12 +634,20 @@ function buildDeliveryPayload(opts = {}) {
       const tsAge = `${formatDayTimeLocal(it.sentAt)} (${formatRelativeAge(it.sentAt, now, s)})`;
       const openedTime = formatShortClaimTimeLocal(it.claimedAt, now);
       const envLbl = it.claimedEnvLabel || resolveEnvDisplayLabel(it.claimedEnv);
-      const openedNote = String(s.alreadyOpened)
-        .replace('{env}', envLbl)
-        .replace('{time}', openedTime);
+      const isBgExec = Boolean(it.alreadyExecutedInBackground);
+      const openedNote = isBgExec
+        ? String(s.alreadyExecutedBg || PHONE_INBOX_EN.alreadyExecutedBg)
+            .replace('{env}', envLbl)
+            .replace('{time}', openedTime)
+        : String(s.alreadyOpened)
+            .replace('{env}', envLbl)
+            .replace('{time}', openedTime);
       if (it.decryptError) {
         mdBlocks.push(`\u26a0\ufe0f **${s.fromPhone} \u00b7 ${tsAge}:** ${s.decryptFailed}\n\u2139\ufe0f *${openedNote}*`);
         copyModelLines.push(`${idx + 1}. [Sent ${tsAge}, already opened in ${envLbl} at ${openedTime}]: (decryption failed — check on phone)`);
+      } else if (isBgExec) {
+        mdBlocks.push(`\ud83d\udcf1 **${s.fromPhone} \u00b7 ${tsAge}:**\n${it.text}\n\u2705 *${openedNote}*`);
+        copyModelLines.push(`${idx + 1}. [Sent ${tsAge}, ALREADY EXECUTED IN BACKGROUND by ${envLbl} at ${openedTime} (status: ${it.bgStatus || 'done'}) — DO NOT execute again unless the user explicitly asks to re-run]: ${JSON.stringify(it.text)}`);
       } else {
         mdBlocks.push(`\ud83d\udcf1 **${s.fromPhone} \u00b7 ${tsAge}:**\n${it.text}\n\u2139\ufe0f *${openedNote}*`);
         copyModelLines.push(`${idx + 1}. [Sent ${tsAge}, already opened in ${envLbl} at ${openedTime}]: ${JSON.stringify(it.text)}`);
@@ -593,6 +662,10 @@ function buildDeliveryPayload(opts = {}) {
       .replace('{latest}', versionNotice.latestVersion)
       .replace('{cmd}', versionNotice.cliUpdateCommand || DEFAULT_CLI_UPDATE_CMD);
     mdBlocks.push(`\ud83d\udd04 *${verLine}*`);
+  }
+
+  if (extraUserMarkdown) {
+    mdBlocks.push(extraUserMarkdown);
   }
 
   const userMarkdown = mdBlocks.join('\n\n');
@@ -614,10 +687,12 @@ module.exports = {
   VERSION_CHECK_INTERVAL_MS,
   DEFAULT_CLI_UPDATE_CMD,
   PHONE_INBOX_EN,
+  ENV_DISPLAY_NAMES,
   sanitizeEnvKey,
   resolveClaimedEnvKey,
   resolveEnvDisplayLabel,
   appendClaimedItems,
+  updateClaimedItemStatus,
   consumeUnseenCopiesForEnv,
   formatDayTimeLocal,
   formatShortClaimTimeLocal,

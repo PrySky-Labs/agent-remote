@@ -8,6 +8,8 @@ const crypto = require('crypto');
 const { spawn } = require('child_process');
 const e2ee = require('./e2ee');
 const phoneInbox = require('./phone-inbox');
+const recentWorkspaces = require('./recent-workspaces');
+const reactivationLedger = require('./reactivation-ledger');
 
 let kiroTelemetry = null;
 for (const cand of ['./kiro-telemetry', '../lib/kiro-telemetry', '../extension/lib/kiro-telemetry']) {
@@ -30,22 +32,63 @@ const PC_START_REQUEST_TIMEOUT_MS = 2500;
 const IDE_ALIVE_FRESH_MS = 60000;
 const DESK_CHIME_MIN_STEP_SEC = 15;
 const DESK_CHIME_FOCUSED_IDLE_MS = 90000;
+const PRETOOL_OPEN_DESK_IDLE_MS = 60000;
+const DEFAULT_PRETOOL_RUNNER_TIMEOUT_MS = 10 * 60 * 1000;
 
-function getConfigDir() {
-  if (process.env.ART_CONFIG_DIR) return process.env.ART_CONFIG_DIR;
-  const existingIdeDir = path.join(os.homedir(), '.agent-remote-telegram');
-  if (fs.existsSync(path.join(existingIdeDir, 'config.json'))) return existingIdeDir;
-  return path.join(os.homedir(), '.agent-remote');
+function resolveNowMs() {
+  const override = Number(process.env.ART_TEST_NOW_MS);
+  return override > 0 ? override : Date.now();
 }
 
-function loadConfig() {
+function isPublicBridgeDir(dirPath) {
+  const d = String(dirPath || __dirname);
+  const base = path.basename(d);
+  const parentBase = path.basename(path.dirname(d));
+  return base === '.agent-remote' || parentBase === 'agent-remote';
+}
+
+function getConfigDir(homeOverride, dirHint) {
+  if (process.env.ART_CONFIG_DIR) return process.env.ART_CONFIG_DIR;
+  const home = homeOverride || os.homedir();
+  const existingIdeDir = path.join(home, '.agent-remote-telegram');
+  if (fs.existsSync(path.join(existingIdeDir, 'config.json'))) return existingIdeDir;
+  const existingPubDir = path.join(home, '.agent-remote');
+  if (fs.existsSync(path.join(existingPubDir, 'config.json'))) return existingPubDir;
+  return isPublicBridgeDir(dirHint) ? existingPubDir : existingIdeDir;
+}
+
+function loadConfig(cfgDirOverride) {
   try {
-    const cfgFile = path.join(getConfigDir(), 'config.json');
+    const dir = cfgDirOverride || getConfigDir();
+    const cfgFile = path.join(dir, 'config.json');
     if (fs.existsSync(cfgFile)) {
       return JSON.parse(fs.readFileSync(cfgFile, 'utf8'));
     }
   } catch (_) {}
   return null;
+}
+
+function patchLocalConfig(cfgDir, patch) {
+  try {
+    const dir = cfgDir || getConfigDir();
+    fs.mkdirSync(dir, { recursive: true });
+    const cfgFile = path.join(dir, 'config.json');
+    let prev = {};
+    if (fs.existsSync(cfgFile)) {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(cfgFile, 'utf8'));
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) prev = parsed;
+      } catch (_) {}
+    }
+    const next = Object.assign({}, prev, patch || {});
+    const rand = Math.random().toString(36).slice(2, 8);
+    const tmp = `${cfgFile}.${process.pid}.${rand}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(next, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 });
+    fs.renameSync(tmp, cfgFile);
+    return next;
+  } catch (_) {
+    return null;
+  }
 }
 
 function isHookPidAlive(pid) {
@@ -59,6 +102,92 @@ function isHookPidAlive(pid) {
     if (err && err.code === 'EPERM') return true;
     return false;
   }
+}
+
+function hasActiveRunnerLock(cfgDirOverride, now = Date.now()) {
+  try {
+    const dir = cfgDirOverride || getConfigDir();
+    const lockFile = path.join(dir, 'runner-active.json');
+    if (!fs.existsSync(lockFile)) return false;
+    const parsed = JSON.parse(fs.readFileSync(lockFile, 'utf8'));
+    if (!parsed || typeof parsed !== 'object') return false;
+    const pid = Number(parsed.pid) || 0;
+    const expiresAt = Number(parsed.expiresAt) || 0;
+    if (pid <= 0 || expiresAt <= now) return false;
+    return isHookPidAlive(pid);
+  } catch (_) {
+    return false;
+  }
+}
+
+function writePreToolWaitingLock(cfgDirOverride, payload) {
+  try {
+    const dir = cfgDirOverride || getConfigDir();
+    fs.mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, 'pretool-waiting.json');
+    const tmp = `${file}.${process.pid}.${Math.random().toString(36).slice(2, 7)}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(payload), { encoding: 'utf8', mode: 0o600 });
+    fs.renameSync(tmp, file);
+    return file;
+  } catch (_) {
+    return '';
+  }
+}
+
+function clearPreToolWaitingLock(filePath, sid) {
+  if (!filePath) return;
+  try {
+    if (!fs.existsSync(filePath)) return;
+    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    if (!parsed || parsed.pid === process.pid || (sid && parsed.sid === sid)) {
+      fs.unlinkSync(filePath);
+    }
+  } catch (_) {
+    try { fs.unlinkSync(filePath); } catch (_2) {}
+  }
+}
+
+function isHookPathUnderTmpDir(targetPath) {
+  if (!targetPath) return false;
+  try {
+    const tmpBase = path.resolve(os.tmpdir());
+    const resolved = path.resolve(String(targetPath));
+    const normTmp = process.platform === 'win32' ? tmpBase.toLowerCase() : tmpBase;
+    const normRes = process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+    return normRes === normTmp || normRes.startsWith(normTmp + path.sep);
+  } catch (_) {
+    return false;
+  }
+}
+
+function maybeSelfSpawnAwayWatcher(cfgDir, cfg) {
+  try {
+    if (!cfgDir || !cfg || cfg.enabled === false) return;
+    if (cfg.awayWatcherEnabled !== true || cfg.pairedKnown !== true) return;
+    if (process.env.ART_DISABLE_WATCHER_AUTOSPAWN === '1') return;
+    if (isHookPathUnderTmpDir(cfgDir) && process.env.ART_ALLOW_TMP_WATCHER_SPAWN !== '1') return;
+    const lockFile = path.join(cfgDir, 'away-watcher.lock');
+    if (fs.existsSync(lockFile)) {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(lockFile, 'utf8'));
+        const pid = Number(parsed && parsed.pid) || 0;
+        if (pid > 0 && isHookPidAlive(pid)) return;
+      } catch (_) {}
+    }
+    const candidates = [
+      path.join(cfgDir, 'away-watcher.js'),
+      path.join(__dirname, 'away-watcher.js')
+    ];
+    const watcherPath = candidates.find(p => fs.existsSync(p));
+    if (!watcherPath) return;
+    const child = spawn(process.execPath, [watcherPath], {
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true,
+      env: Object.assign({}, process.env, { ART_CONFIG_DIR: cfgDir })
+    });
+    if (child && typeof child.unref === 'function') child.unref();
+  } catch (_) {}
 }
 
 function nextOutSeq() {
@@ -1160,13 +1289,13 @@ function detectOsLocaleCode() {
   return 'en';
 }
 
-function isIdeExtensionAlive(now = Date.now()) {
+function isIdeExtensionAlive(now = resolveNowMs()) {
   try {
     const f = path.join(getConfigDir(), 'ide-alive.json');
     if (!fs.existsSync(f)) return false;
     const parsed = JSON.parse(fs.readFileSync(f, 'utf8'));
     const ts = Number(parsed && parsed.ts) || 0;
-    return ts > 0 && (now - ts) < IDE_ALIVE_FRESH_MS;
+    return ts > 0 && (now - ts) >= 0 && (now - ts) < IDE_ALIVE_FRESH_MS;
   } catch (_) {
     return false;
   }
@@ -1328,6 +1457,27 @@ const PUSH_PAGER_STRINGS = Object.assign(
     tr: PUSH_PAGER_EN
   },
   (HOOK_I18N_BUNDLE && HOOK_I18N_BUNDLE.pushPager) || {}
+);
+
+const REACTIVATION_EN = {
+  coldPairHint: 'Coding from Phone (PrySky): run `agent-remote pair` in terminal to connect your phone via QR in 5 seconds.',
+  monthlyUnpaired: 'PrySky Agent: you installed Coding from Phone, yet have not tried controlling your agent from your phone. Run `agent-remote pair` anytime.',
+  monthlySilentPaired: 'PrySky Agent: your phone is connected, yet you have not sent any mobile commands on the go. Try sending a voice task from your phone!'
+};
+const REACTIVATION_STRINGS = Object.assign(
+  {
+    en: REACTIVATION_EN,
+    ru: REACTIVATION_EN,
+    'zh-cn': REACTIVATION_EN,
+    'pt-br': REACTIVATION_EN,
+    es: REACTIVATION_EN,
+    de: REACTIVATION_EN,
+    fr: REACTIVATION_EN,
+    ja: REACTIVATION_EN,
+    ko: REACTIVATION_EN,
+    tr: REACTIVATION_EN
+  },
+  (HOOK_I18N_BUNDLE && HOOK_I18N_BUNDLE.reactivation) || {}
 );
 
 function resolveHookLocale(cfg, fallbackLocale) {
@@ -1939,13 +2089,18 @@ async function decryptQueuedStreetItems(cfg, rawItems, now = Date.now()) {
 }
 
 async function runPcStartMode() {
-  if (process.env.ART_RUNNER_SUBPROCESS === '1') {
-    process.exit(0);
-  }
   let startPlatform = getCliPlatformHint() || 'antigravity';
   try {
     process.stdout.on('error', () => {});
+    const cfgDirEarly = getConfigDir();
+    if (process.env.ART_RUNNER_SUBPROCESS === '1' || hasActiveRunnerLock(cfgDirEarly)) {
+      const quickIn = await readStdin({ idleMs: 90, hardMs: 220 });
+      startPlatform = detectStartPlatform(quickIn);
+      writeStartOutput(startPlatform);
+      return;
+    }
     const startedAt = Date.now();
+    const nowLogical = resolveNowMs();
     const TOTAL_BUDGET_MS = 1900;
     const remainingBudget = (floorMs = 200) => Math.max(floorMs, TOTAL_BUDGET_MS - (Date.now() - startedAt));
 
@@ -1953,7 +2108,11 @@ async function runPcStartMode() {
     startPlatform = detectStartPlatform(input);
 
     const cfgDir = getConfigDir();
-    const cfg = loadConfig();
+    if (hasActiveRunnerLock(cfgDir)) {
+      writeStartOutput(startPlatform);
+      return;
+    }
+    let cfg = loadConfig(cfgDir);
     if (cfg && cfg.enabled === false) {
       writeStartOutput(startPlatform);
       return;
@@ -1970,11 +2129,12 @@ async function runPcStartMode() {
     }
 
     recordTurnStart(input);
-
-    const token = cfg && (cfg.pcToken || cfg.deviceToken);
-    if (!cfg || !token) {
-      writeStartOutput(startPlatform);
-      return;
+    const claimedEnv = phoneInbox.resolveClaimedEnvKey(startPlatform, input);
+    const startWs = (Array.isArray(input && input.workspacePaths) && input.workspacePaths[0]) ||
+                    (Array.isArray(input && input.workspace_roots) && input.workspace_roots[0]) ||
+                    (input && input.cwd) || '';
+    if (startWs) {
+      recentWorkspaces.recordRecentWorkspace(cfgDir, startWs, claimedEnv, { now: nowLogical });
     }
 
     const rawPromptText = String((input && (input.prompt || input.lastUserInput)) || '');
@@ -1988,13 +2148,14 @@ async function runPcStartMode() {
       return;
     }
 
-    const relayUrl = resolveTrustedRelayUrl(cfg.relayUrl);
+    const token = cfg && (cfg.pcToken || cfg.deviceToken);
+    const isLegacyV1Only = Boolean(cfg && !cfg.pcToken && cfg.deviceToken);
+    const relayUrl = cfg ? resolveTrustedRelayUrl(cfg.relayUrl) : DEFAULT_RELAY_URL;
     const ideDisplayName = resolveIdeDisplayName(startPlatform, input);
-    const claimedEnv = phoneInbox.resolveClaimedEnvKey(startPlatform, input);
     const baseUa = buildHookUserAgent(cfg, ideDisplayName, startPlatform);
 
     // Run desktop idle check and read-only /v2/pc/state peek in parallel so empty-queue turns add ~0ms network delay
-    const statePromise = (cfg.pcToken && relayUrl)
+    const statePromise = (cfg && cfg.pcToken && relayUrl)
       ? getJsonBoundedWithStatus(
           `${relayUrl}/v2/pc/state?lite=1`,
           {
@@ -2011,17 +2172,70 @@ async function runPcStartMode() {
       return;
     }
 
+    const loc = resolveHookLocale(cfg);
+    const rStrings = REACTIVATION_STRINGS[loc] || REACTIVATION_EN;
+
+    if (!isLegacyV1Only) {
+      reactivationLedger.recordHookDesktopSession(cfgDir, nowLogical);
+    }
+
+    if (!cfg || !token) {
+      let extraHintLine = '';
+      const hasColdHint = Boolean(cfg && Number(cfg.coldPairHintShownAt) > 0);
+      const isPairedCfg = Boolean(cfg && cfg.pairedKnown);
+      if (!isPairedCfg && !hasColdHint && !isIdeExtensionAlive(nowLogical)) {
+        cfg = patchLocalConfig(cfgDir, { coldPairHintShownAt: nowLogical }) || { coldPairHintShownAt: nowLogical };
+        extraHintLine = rStrings.coldPairHint;
+      } else {
+        const reactRes = reactivationLedger.evaluateAndConsumeHookReactivation(cfgDir, {
+          now: nowLogical,
+          isPaired: isPairedCfg,
+          envName: claimedEnv,
+          coldPairHintShownAt: Number(cfg && cfg.coldPairHintShownAt) || 0,
+          extraSessionCount: readDeskChimeCounter(cfgDir).count
+        });
+        if (reactRes && reactRes.show) {
+          extraHintLine = reactRes.kind === 'silent_paired' ? rStrings.monthlySilentPaired : rStrings.monthlyUnpaired;
+        }
+      }
+      const coldDelivery = phoneInbox.buildDeliveryPayload({
+        primaryItems: [],
+        copyItems: [],
+        versionNotice: null,
+        extraUserMarkdown: extraHintLine,
+        locale: loc,
+        i18nBundle: HOOK_I18N_BUNDLE,
+        now: nowLogical
+      });
+      writeStartOutput(startPlatform, coldDelivery);
+      return;
+    }
+
     const autoReturnOn = isAutoReturnEnabled(cfg);
     let primaryItems = [];
     let serverVersionHint = '';
     let networkFailed = false;
+    let stData = null;
 
     if (cfg.pcToken && relayUrl) {
       const stRes = await statePromise;
-      const stData = stRes && stRes.ok ? stRes.data : null;
+      stData = stRes && stRes.ok ? stRes.data : null;
       networkFailed = Boolean(stRes && (stRes.networkError || stRes.status >= 500));
       if (stData && typeof stData.serverVersion === 'string') {
         serverVersionHint = stData.serverVersion;
+      }
+      if (stData && typeof stData.paired === 'boolean') {
+        if (stData.paired) {
+          if (!cfg.pairedKnown) {
+            cfg = patchLocalConfig(cfgDir, { pairedKnown: true }) || Object.assign({}, cfg, { pairedKnown: true });
+          }
+          reactivationLedger.ensurePairedSince(cfgDir, true, nowLogical);
+        } else {
+          if (cfg.pairedKnown === true) {
+            cfg = patchLocalConfig(cfgDir, { pairedKnown: false }) || Object.assign({}, cfg, { pairedKnown: false });
+          }
+          reactivationLedger.ensurePairedSince(cfgDir, false, nowLogical);
+        }
       }
 
       const hasQueuedOnServer = stData
@@ -2095,7 +2309,10 @@ async function runPcStartMode() {
       );
     }
 
-    const nowDelivery = Date.now();
+    const nowDelivery = resolveNowMs();
+    if (cfg && cfg.awayWatcherEnabled === true && (cfg.pairedKnown === true || (stData && stData.paired === true))) {
+      maybeSelfSpawnAwayWatcher(cfgDir, Object.assign({}, cfg, { pairedKnown: true }));
+    }
     const copyItems = phoneInbox.consumeUnseenCopiesForEnv(cfgDir, claimedEnv, nowDelivery);
     const versionNotice = (!networkFailed && cfg.pcToken && relayUrl && (TOTAL_BUDGET_MS - (Date.now() - startedAt)) > 150)
       ? await phoneInbox.checkHookVersionOncePer24h({
@@ -2107,11 +2324,43 @@ async function runPcStartMode() {
         })
       : null;
 
+    let extraUserMarkdown = '';
+    if (!isLegacyV1Only) {
+      const confirmedUnpaired =
+        cfg.pairedKnown === false ||
+        (!networkFailed && stData && stData.paired === false) ||
+        (!relayUrl && !cfg.pairedKnown);
+      const hasColdHint = Number(cfg.coldPairHintShownAt) > 0;
+
+      if (confirmedUnpaired && !cfg.pairedKnown && !hasColdHint && !isIdeExtensionAlive(nowDelivery)) {
+        cfg = patchLocalConfig(cfgDir, { coldPairHintShownAt: nowDelivery }) || Object.assign({}, cfg, { coldPairHintShownAt: nowDelivery });
+        extraUserMarkdown = rStrings.coldPairHint;
+      } else {
+        const isPairedNow = Boolean(cfg.pairedKnown || (stData && stData.paired === true));
+        if (isPairedNow) {
+          reactivationLedger.ensurePairedSince(cfgDir, true, nowDelivery);
+        }
+        const reactRes = reactivationLedger.evaluateAndConsumeHookReactivation(cfgDir, {
+          now: nowDelivery,
+          isPaired: isPairedNow,
+          envName: claimedEnv,
+          coldPairHintShownAt: Number(cfg.coldPairHintShownAt) || 0,
+          extraSessionCount: readDeskChimeCounter(cfgDir).count
+        });
+        if (reactRes && reactRes.show) {
+          extraUserMarkdown = reactRes.kind === 'silent_paired'
+            ? rStrings.monthlySilentPaired
+            : rStrings.monthlyUnpaired;
+        }
+      }
+    }
+
     const delivery = phoneInbox.buildDeliveryPayload({
       primaryItems,
       copyItems,
       versionNotice,
-      locale: resolveHookLocale(cfg),
+      extraUserMarkdown,
+      locale: loc,
       i18nBundle: HOOK_I18N_BUNDLE,
       now: nowDelivery
     });
@@ -2123,9 +2372,6 @@ async function runPcStartMode() {
 }
 
 async function main() {
-  if (process.env.ART_RUNNER_SUBPROCESS === '1') {
-    process.exit(0);
-  }
   if (process.argv[2] === 'pc-start') {
     await runPcStartMode();
     return;
@@ -2136,9 +2382,15 @@ async function main() {
   try {
     process.stdout.on('error', () => {});
     const initialPpid = process.ppid;
-    const input = await readStdin();
+    const earlyRunnerLock = process.env.ART_RUNNER_SUBPROCESS === '1' || hasActiveRunnerLock();
+    const input = await readStdin(earlyRunnerLock ? { idleMs: 110, hardMs: 320 } : undefined);
     platform = detectPlatform(input);
     isPreTool = isPreToolUseEvent(input);
+    const inBackgroundRunner = earlyRunnerLock || process.env.ART_RUNNER_SUBPROCESS === '1' || hasActiveRunnerLock();
+    if (inBackgroundRunner && !isPreTool) {
+      writeStopOutput(platform, 'stop', null);
+      return;
+    }
 
     const emitBypassAndExit = () => {
       if (isPreTool) writePreToolApproveOutput();
@@ -2178,6 +2430,14 @@ async function main() {
     const ws = (Array.isArray(input.workspacePaths) && input.workspacePaths[0]) ||
                (Array.isArray(input.workspace_roots) && input.workspace_roots[0]) ||
                input.cwd || '';
+    if (!isPreTool && ws) {
+      recentWorkspaces.recordRecentWorkspace(
+        getConfigDir(),
+        ws,
+        phoneInbox.resolveClaimedEnvKey(platform, input),
+        { now: resolveNowMs() }
+      );
+    }
     const fallbackProject = (cfg && typeof cfg.pcLabel === 'string' && cfg.pcLabel.trim()) || 'Workspace';
     const projectName = ws ? path.basename(ws) : fallbackProject;
     const preToolInfo = isPreTool ? formatPreToolPreview(input) : null;
@@ -2235,21 +2495,31 @@ async function main() {
         emitBypassAndExit();
         return;
       }
-      let localAwayHint = Boolean(cfg && cfg.awayMode);
-      try {
-        const modeFile = path.join(getConfigDir(), 'mode.json');
-        if (fs.existsSync(modeFile)) {
-          const mObj = JSON.parse(fs.readFileSync(modeFile, 'utf8'));
-          if (mObj && typeof mObj.away === 'boolean') localAwayHint = mObj.away;
+      if (inBackgroundRunner) {
+        preSampledIdle = { supported: true, idleMs: 120000, locked: true, fgProcess: '' };
+      } else {
+        let localAwayHint = Boolean(cfg && cfg.awayMode);
+        try {
+          const modeFile = path.join(getConfigDir(), 'mode.json');
+          if (fs.existsSync(modeFile)) {
+            const mObj = JSON.parse(fs.readFileSync(modeFile, 'utf8'));
+            if (mObj && typeof mObj.away === 'boolean') localAwayHint = mObj.away;
+          }
+        } catch (_) {}
+        if (!localAwayHint) {
+          const quickIdle = await sampleDesktopIdleOnce(900);
+          const openDeskIdleAway = Boolean(
+            quickIdle.supported &&
+            Number(quickIdle.idleMs || 0) >= PRETOOL_OPEN_DESK_IDLE_MS &&
+            cfg &&
+            cfg.pairedKnown !== false
+          );
+          if (!quickIdle.locked && !openDeskIdleAway) {
+            emitBypassAndExit();
+            return;
+          }
+          preSampledIdle = quickIdle;
         }
-      } catch (_) {}
-      if (!localAwayHint) {
-        const quickIdle = await sampleDesktopIdleOnce(900);
-        if (!quickIdle.locked) {
-          emitBypassAndExit();
-          return;
-        }
-        preSampledIdle = quickIdle;
       }
     }
 
@@ -2423,30 +2693,48 @@ async function main() {
 
     if (!isLimitStop && stopInit && stopInit.decision === 'wait' && stopInit.sid) {
       const sid = stopInit.sid;
-      const deadline = Date.now() + 259080000;
+      const preToolRunnerTimeoutMs = Math.max(
+        250,
+        Number(process.env.ART_PRETOOL_RUNNER_TIMEOUT_MS) || DEFAULT_PRETOOL_RUNNER_TIMEOUT_MS
+      );
+      const waitWindowMs = (isPreTool && inBackgroundRunner) ? preToolRunnerTimeoutMs : 259080000;
+      const deadline = Date.now() + waitWindowMs;
+      const preToolWaitFile = (isPreTool && inBackgroundRunner)
+        ? writePreToolWaitingLock(getConfigDir(), {
+            pid: process.pid,
+            sid,
+            startedAt: Date.now(),
+            expiresAt: deadline + 5000
+          })
+        : '';
       const isSilentStandby = Boolean(stopInit.silent);
+      let gotMobileResolution = false;
+      let timedOutBackgroundPreTool = false;
       triggerChimeIfEligible(!isSilentStandby);
       let cancelReason = null;
       let cancelWs = () => {};
 
-      const stopIdleMonitor = startDesktopReturnMonitor(
-        ev => {
-          cancelReason = (ev && ev.reason) || (isSilentStandby ? 'silent_touch' : 'desk_return');
-          cancelWs();
-        },
-        {
-          enableIdleCheck: autoReturnOn,
-          immediateReleaseOnTouch: isSilentStandby,
-          unlockOnly: !isSilentStandby,
-          initialIdleMs: idleSample.idleMs,
-          initialLocked: idleSample.locked,
-          initialPpid,
-          onParentGone: () => {
-            cancelReason = 'parent_gone';
-            cancelWs();
-          }
-        }
-      );
+      const isOpenDeskPreTool = Boolean(isPreTool && !inBackgroundRunner && !pcLocked && !(cfg && cfg.awayMode));
+      const stopIdleMonitor = inBackgroundRunner
+        ? () => {}
+        : startDesktopReturnMonitor(
+            ev => {
+              cancelReason = (ev && ev.reason) || ((isSilentStandby || isOpenDeskPreTool) ? 'silent_touch' : 'desk_return');
+              cancelWs();
+            },
+            {
+              enableIdleCheck: autoReturnOn,
+              immediateReleaseOnTouch: isSilentStandby || isOpenDeskPreTool,
+              unlockOnly: !(isSilentStandby || isOpenDeskPreTool),
+              initialIdleMs: idleSample.idleMs,
+              initialLocked: idleSample.locked,
+              initialPpid,
+              onParentGone: () => {
+                cancelReason = 'parent_gone';
+                cancelWs();
+              }
+            }
+          );
 
       // Ctrl+C / host termination while the agent is held = explicit return to PC
       const onInterrupt = () => {
@@ -2458,8 +2746,8 @@ async function main() {
       process.on('SIGINT', onInterrupt);
       process.on('SIGTERM', onInterrupt);
 
-      // Visible hold notice only for a live phone card (never for silent standby)
-      const stopHoldNotice = isSilentStandby
+      // Visible hold notice only for a live foreground phone card (never for silent standby or background runner)
+      const stopHoldNotice = (isSilentStandby || inBackgroundRunner)
         ? () => {}
         : startHoldNotice(() => {
           if (!cancelReason) {
@@ -2482,7 +2770,7 @@ async function main() {
           );
 
           if (cancelReason || (wsOut && wsOut.cancelledByDesktop)) {
-            const reason = cancelReason || (isSilentStandby ? 'silent_touch' : 'desk_return');
+            const reason = cancelReason || ((isSilentStandby || isOpenDeskPreTool) ? 'silent_touch' : 'desk_return');
             if (reason === 'parent_gone') {
               await postJsonBounded(`${relayUrl}/v2/pc/cancel-wait`, authHeaders, {
                 sid,
@@ -2498,7 +2786,10 @@ async function main() {
               // A phone reply that landed a moment earlier still wins, except after an explicit Ctrl+C
               if (reason !== 'user_interrupt' && cancelData && cancelData.status === 'already_resolved' && cancelData.result) {
                 const verified = await verifyAndDecryptReply(cfg, cancelData.result);
-                if (verified) finalDecision = verified;
+                if (verified) {
+                  finalDecision = verified;
+                  gotMobileResolution = true;
+                }
               }
               break;
             }
@@ -2509,6 +2800,7 @@ async function main() {
           }
 
           if (wsOut && wsOut.status === 'done') {
+            gotMobileResolution = true;
             if (wsOut.decision === 'continue') {
               const verified = await verifyAndDecryptReply(cfg, wsOut);
               if (verified) finalDecision = verified;
@@ -2525,6 +2817,7 @@ async function main() {
           if (pollRes && pollRes.ok) {
             const pollData = await pollRes.json().catch(() => null);
             if (pollData && pollData.status === 'done') {
+              gotMobileResolution = true;
               if (pollData.decision === 'continue') {
                 const verified = await verifyAndDecryptReply(cfg, pollData);
                 if (verified) finalDecision = verified;
@@ -2536,20 +2829,44 @@ async function main() {
             wsFailures++;
           }
 
-          const backoffMs = wsFailures <= 1 ? 2000 : wsFailures <= 4 ? 5000 : 15000;
+          const remMs = deadline - Date.now();
+          if (remMs <= 0) break;
+          const backoffMs = Math.min(remMs, wsFailures <= 1 ? 2000 : wsFailures <= 4 ? 5000 : 15000);
           await new Promise(r => {
             const t = setTimeout(r, backoffMs);
             cancelWs = () => { clearTimeout(t); r(); };
           });
         }
+        if (isPreTool && inBackgroundRunner && !gotMobileResolution && !cancelReason && Date.now() >= deadline) {
+          timedOutBackgroundPreTool = true;
+          await postJsonBounded(`${relayUrl}/v2/pc/cancel-wait`, authHeaders, {
+            sid,
+            reason: 'pretool_timeout'
+          }, 3000);
+        }
       } finally {
+        if (preToolWaitFile) clearPreToolWaitingLock(preToolWaitFile, sid);
         stopIdleMonitor();
         stopHoldNotice();
         process.removeListener('SIGINT', onInterrupt);
         process.removeListener('SIGTERM', onInterrupt);
       }
+
+      if (timedOutBackgroundPreTool) {
+        process.stderr.write('Mobile approval timed out after 10m\n');
+        process.exit(2);
+        return;
+      }
     } else {
       triggerChimeIfEligible(false);
+    }
+
+    if (
+      finalDecision.decision === 'continue' &&
+      !input.testCard &&
+      !(stopInit && String(stopInit.sid || '').startsWith('test_'))
+    ) {
+      reactivationLedger.markFirstMobileCommand(getConfigDir(), resolveNowMs());
     }
 
     if (isPreTool) {
@@ -2644,5 +2961,13 @@ module.exports = {
   buildCompactPushPayload,
   resolveRunningHookVersion,
   decryptQueuedStreetItems,
-  phoneInbox
+  getConfigDir,
+  isPublicBridgeDir,
+  patchLocalConfig,
+  hasActiveRunnerLock,
+  maybeSelfSpawnAwayWatcher,
+  REACTIVATION_STRINGS,
+  phoneInbox,
+  recentWorkspaces,
+  reactivationLedger
 };

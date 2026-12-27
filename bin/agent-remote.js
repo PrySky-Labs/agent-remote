@@ -24,12 +24,13 @@ function printHelp() {
     `Coding from Phone (Agent Remote) v${ver} — Zero-Knowledge E2EE Mobile Voice Remote Control (PrySky Labs)`,
     '',
     'Usage:',
-    '  agent-remote pair          Show QR code to connect your phone (15s camera scan, no signup)',
+    '  agent-remote pair [--print-url]  Show QR code to connect your phone (15s camera scan, no signup)',
     '  agent-remote status        Check paired phones and current PC / Phone mode',
     '  agent-remote mobile        Switch to Phone Mode before stepping away (works on Win+L)',
     '  agent-remote pc            Switch back to PC Mode',
     '  agent-remote approve       Approve a pending phone pairing request',
     '  agent-remote disconnect    Disconnect phones & rotate local AES-256-GCM encryption key',
+    '  agent-remote watcher [on|off|status]  Manage Background Receiver when editor is closed',
     '  agent-remote setup         Configure local hooks for Claude Code, Gemini CLI, Cursor, Antigravity & Codex',
     '  agent-remote uninstall     Remove local hooks cleanly'
   ].join('\n'));
@@ -47,6 +48,8 @@ function askLine(promptText) {
 
 async function cmdPair(args) {
   const noBrowser = args.includes('--no-browser');
+  const printUrl = args.includes('--print-url');
+  const noWait = args.includes('--no-wait');
   const daemonizeSec = args.includes('--hold-server') ? 120 : 0;
 
   const session = await core.initPairingSession();
@@ -73,8 +76,16 @@ async function cmdPair(args) {
 
   console.log('\n1. Open your phone\'s standard Camera app (never type URLs manually) and scan:\n');
   console.log(core.renderUnicodeQr(session.qrUrl));
+  if (printUrl) {
+    console.log(`\nPairing link: ${session.qrUrl}`);
+  }
   console.log(`\nLocal crisp QR & 1-click Approve card: ${localSrv.url}`);
   if (!noBrowser) core.openDesktopUrl(localSrv.url);
+
+  if (noWait) {
+    localSrv.close();
+    return;
+  }
 
   console.log('\nWaiting up to 2 minutes for your phone scan (press Ctrl+C to cancel)...');
   const deadline = Date.now() + 120000;
@@ -127,9 +138,11 @@ async function cmdPair(args) {
         console.log(`Status: Offline (${st.error || 'Relay unreachable'})`);
         process.exit(1);
       }
+      const wst = typeof core.getWatcherStatus === 'function' ? core.getWatcherStatus() : { enabled: false, running: false };
       console.log(`Status: ${st.paired ? 'Paired' : 'Not paired yet (run `agent-remote pair`)'}`);
       console.log(`Mode: ${st.awayMode ? 'Phone (Mobile Alerts Active)' : 'PC (At Desk)'}`);
       console.log(`Local Hooks: ${st.hooksEnabled ? 'Active' : 'Disabled'}`);
+      console.log(`Background Receiver: ${wst.enabled ? (wst.running ? `On (PID ${wst.pid})` : 'On') : 'Off'}`);
       if (st.phones.length > 0) {
         console.log(`Paired Phones (${st.phones.length}): ${st.phones.map(p => p.label || p.userLabel || p.phoneId).join(', ')}`);
       }
@@ -170,6 +183,31 @@ async function cmdPair(args) {
       const res = await core.disconnectAllPhones();
       if (!res.ok) throw new Error('Failed to rotate key on relay');
       console.log('All phones disconnected and local 256-bit AES-256-GCM key rotated.');
+      return;
+    }
+    if (sub === 'watcher' || sub === 'receiver') {
+      const action = String(args[1] || 'status').toLowerCase();
+      if (action === 'on' || action === 'enable' || action === 'start') {
+        core.installWorkstationHooks();
+        const st = await core.getPcState();
+        const r = core.setWatcherEnabled(true, { paired: Boolean(st && st.paired) });
+        if (!r.ok && r.reason === 'not_paired') {
+          console.log('Background Receiver preference saved (On). Pair your phone first via `agent-remote pair` to start it.');
+          return;
+        }
+        console.log(`Background Receiver: On${r.pid ? ` (PID ${r.pid})` : ''}`);
+        return;
+      }
+      if (action === 'off' || action === 'disable' || action === 'stop') {
+        core.setWatcherEnabled(false);
+        await core.notifyWatcherDisabled();
+        console.log('Background Receiver: Off (daemon stopped and autostart removed).');
+        return;
+      }
+      const wst = core.getWatcherStatus();
+      console.log(`Background Receiver: ${wst.enabled ? 'On' : 'Off'}`);
+      console.log(`Daemon Running: ${wst.running ? `Yes (PID ${wst.pid}, ${wst.wsState})` : 'No'}`);
+      console.log(`OS Autostart: ${wst.autostartRegistered ? 'Registered' : 'Off'}`);
       return;
     }
     if (sub === 'setup' || sub === 'install') {
