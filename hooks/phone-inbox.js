@@ -30,8 +30,8 @@ for (const cand of ['./multi-window-coord', '../lib/multi-window-coord', '../ext
   } catch (_) {}
 }
 
-const HOOK_VERSION = '2.1.0';
-const HOOK_BUILD = 2100;
+const HOOK_VERSION = '2.1.1';
+const HOOK_BUILD = 2101;
 const INBOX_RETENTION_MS = 72 * 60 * 60 * 1000;
 const INBOX_MAX_ITEMS = 200;
 const UNDECRYPTED_MAX_ITEMS = 50;

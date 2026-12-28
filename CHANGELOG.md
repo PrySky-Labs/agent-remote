@@ -2,6 +2,10 @@
 
 All notable updates to the open-source **Agent Remote — Coding from Phone** client bridge by **[PrySky Labs](https://prysky.com)** are documented here.
 
+## [2.1.1] — 2026-12-28
+- Added **Encrypted Localhost Screen Preview**: tap the `localhost:<port>` chip on any active dev-server step card to capture and inspect an end-to-end encrypted mobile or desktop screen preview on your phone without opening public internet tunnels.
+- Added **Browser Console & Network Error Capture + Voice Fix**: view live `console.error`, uncaught page exceptions, and `5xx` responses alongside the screen preview, zoom full-screen, and tap **Dictate fix for screen** to attach the exact route and error context to your voice reply.
+
 ## [2.1.0] — 2026-12-28
 - Added **Encrypted Step File Summary & On-Demand Color Diff**: inspect modified file chips (`+added / -removed`) directly on each completed mobile step card and pull syntax-colored step changes on demand with automatic secret redaction.
 - Added **Two-Tap Step Rollback (`Undo step` / `Redo step`)**: safely revert an unwanted agent step from your phone without modifying your project's own `.git` history, guarded against overwriting manual desktop edits, and dictate a fresh instruction immediately.

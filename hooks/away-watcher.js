@@ -68,8 +68,8 @@ try {
   HOOK_I18N = {};
 }
 
-const HOOK_VERSION = '2.1.0';
-const HOOK_BUILD = 2100;
+const HOOK_VERSION = '2.1.1';
+const HOOK_BUILD = 2101;
 const DEFAULT_RELAY_URL = 'https://remote.prysky.com';
 const PING_INTERVAL_MS = 50 * 1000;
 const HOOK_MANIFEST_CHECK_MS = 6 * 60 * 60 * 1000;
@@ -86,6 +86,7 @@ const HOT_RELOAD_WATCHED_FILES = [
   'phone-inbox.js',
   'step-checkpoint.js',
   'policy-guard.js',
+  'visual-snapshot.js',
   'multi-agent-runner.js',
   'multi-window-coord.js',
   'keep-awake.js'
@@ -1048,7 +1049,9 @@ async function runWatcherDaemon() {
     diffMeta,
     guardStatus,
     guardAlert,
-    envDriftMeta
+    envDriftMeta,
+    devPorts,
+    wsHash
   }) {
     const cardSeq = coord.nextLockedWatcherOutSeq(cfgDir);
     const pushSeq = coord.nextLockedWatcherOutSeq(cfgDir);
@@ -1076,6 +1079,8 @@ async function runWatcherDaemon() {
     if (guardStatus) cardPayload.guardStatus = guardStatus;
     if (guardAlert) cardPayload.guardAlert = guardAlert;
     if (envDriftMeta) cardPayload.envDriftMeta = envDriftMeta;
+    if (Array.isArray(devPorts) && devPorts.length > 0) cardPayload.devPorts = devPorts;
+    if (wsHash) cardPayload.wsHash = wsHash;
 
     const cardEnvelope = await e2ee.encryptJson(cfg.e2eeKey, cardPayload, {
       deviceId: cfg.deviceId,
@@ -1471,7 +1476,9 @@ async function runWatcherDaemon() {
             diffMeta: runRes.diffMeta,
             guardStatus: runRes.guardStatus,
             guardAlert: runRes.guardAlert,
-            envDriftMeta: runRes.envDriftMeta
+            envDriftMeta: runRes.envDriftMeta,
+            devPorts: runRes.devPorts,
+            wsHash: runRes.wsHash
           });
 
           if (queueId > 0 && taskKind !== 'cross_check') {
@@ -1755,7 +1762,9 @@ async function runWatcherDaemon() {
               diffMeta: runRes.diffMeta,
               guardStatus: runRes.guardStatus,
               guardAlert: runRes.guardAlert,
-              envDriftMeta: runRes.envDriftMeta
+              envDriftMeta: runRes.envDriftMeta,
+              devPorts: runRes.devPorts,
+              wsHash: runRes.wsHash
             });
 
             phoneInbox.updateClaimedItemStatus(cfgDir, queueId, {

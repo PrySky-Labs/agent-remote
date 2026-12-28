@@ -27,8 +27,8 @@ const path = require('path');
 const crypto = require('crypto');
 const { spawn, spawnSync } = require('child_process');
 
-const HOOK_VERSION = '2.1.0';
-const HOOK_BUILD = 2100;
+const HOOK_VERSION = '2.1.1';
+const HOOK_BUILD = 2101;
 const RUNTIME_MANIFEST_FILENAME = 'runtime-manifest.json';
 const RUNTIME_UPDATE_LOCK_FILENAME = 'runtime-update.lock';
 const RUNTIME_STAGING_DIRNAME = 'runtime-staging';
@@ -404,6 +404,7 @@ const WATCHER_RUNTIME_FILES = [
   'reactivation-ledger.js',
   'step-checkpoint.js',
   'policy-guard.js',
+  'visual-snapshot.js',
   'multi-agent-runner.js',
   'multi-window-coord.js',
   'keep-awake.js',

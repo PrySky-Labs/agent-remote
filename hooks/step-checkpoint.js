@@ -24,8 +24,8 @@ const http = require('http');
 const https = require('https');
 const { spawn, spawnSync } = require('child_process');
 
-const HOOK_VERSION = '2.1.0';
-const HOOK_BUILD = 2100;
+const HOOK_VERSION = '2.1.1';
+const HOOK_BUILD = 2101;
 
 const DEFAULT_STALL_TIMEOUT_MS = 120000;
 const DEFAULT_DIFF_CAP_BYTES = 49152;
@@ -90,7 +90,8 @@ const STEP_RPC_ACTIONS = new Set([
   'undo_step',
   'redo_step',
   'revert_env',
-  'keep_env'
+  'keep_env',
+  'capture_visual_snapshot'
 ]);
 
 const SHADOW_INFO_ATTRIBUTES = '* -text -filter -ident\n';
@@ -869,6 +870,7 @@ function scrubSecretTokens(rawText) {
   out = out.replace(/AKIA[0-9A-Z]{16}/g, '[REDACTED]');
   out = out.replace(/xox[baprs]-[A-Za-z0-9-]{10,}/g, '[REDACTED]');
   out = out.replace(/eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g, '[REDACTED]');
+  out = out.replace(/\b(Bearer\s+)[A-Za-z0-9._~+/=-]{16,}/gi, '$1[REDACTED]');
   return out;
 }
 
@@ -2577,6 +2579,12 @@ async function pruneCheckpoints(cfgDir, opts = {}) {
         const st = fs.statSync(auxFull);
         if ((nowPrune - st.mtimeMs) > 3600000) fs.unlinkSync(auxFull);
       } catch (_) {}
+    } else if (/^dev-ports-[0-9a-f]{16}\.json$/.test(auxName)) {
+      const auxFull = path.join(cpDir, auxName);
+      try {
+        const st = fs.statSync(auxFull);
+        if ((nowPrune - st.mtimeMs) > 86400000) fs.unlinkSync(auxFull);
+      } catch (_) {}
     }
   }
   const files = allFiles.filter((f) => /^turns-[0-9a-f]{16}\.json$/.test(f));
@@ -2764,6 +2772,13 @@ function loadPolicyGuardLazy() {
   return null;
 }
 
+function loadVisualSnapshotLazy() {
+  for (const cand of ['./visual-snapshot', '../hooks/visual-snapshot']) {
+    try { return require(cand); } catch (_) {}
+  }
+  return null;
+}
+
 const RPC_DEDUP_TTL_MS = 15 * 60 * 1000;
 const RPC_IN_FLIGHT_MAX_MS = 15000;
 const RPC_IN_FLIGHT_WAIT_MS = 6000;
@@ -2880,6 +2895,11 @@ async function handleStepRpcCommand(cfgDir, cfg, cmdObj, opts = {}) {
       result = pg && typeof pg.keepEnvBaseline === 'function'
         ? pg.keepEnvBaseline(cfgDir, String(cmdObj.envSnapshotId || ''))
         : { ok: false, code: 'POLICY_GUARD_UNAVAILABLE' };
+    } else if (action === 'capture_visual_snapshot') {
+      const vs = loadVisualSnapshotLazy();
+      result = vs && typeof vs.startDetachedVisualSnapshot === 'function'
+        ? vs.startDetachedVisualSnapshot(cfgDir, cfg, cmdObj, opts)
+        : { ok: false, code: 'VISUAL_SNAPSHOT_UNAVAILABLE' };
     }
 
     finalOut = Object.assign({ action, rpcId }, result || { ok: false, code: 'UNKNOWN_ERROR' });
@@ -3012,6 +3032,36 @@ function parseCliFlag(argv, flagName) {
   return '';
 }
 
+function spawnDetachedPortProbePatch(cfgDir, wsPath, opts = {}) {
+  if (!cfgDir || !wsPath || !opts.sid) return { ok: false };
+  const prevCsv = Array.isArray(opts.knownPorts)
+    ? opts.knownPorts.map((p) => Number(p && p.port) || Number(p) || 0).filter((n) => n > 0).sort((a, b) => a - b).join(',')
+    : '';
+  const args = [
+    __filename,
+    'probe-ports',
+    '--cfg', String(cfgDir),
+    '--ws', String(wsPath),
+    '--sid', String(opts.sid),
+    '--prev', prevCsv
+  ];
+  try {
+    const child = spawn(process.execPath, args, {
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true,
+      env: Object.assign({}, process.env, {
+        ELECTRON_RUN_AS_NODE: '1',
+        ART_CONFIG_DIR: String(cfgDir)
+      })
+    });
+    if (child && typeof child.unref === 'function') child.unref();
+    return { ok: true, pid: child.pid || 0 };
+  } catch (_) {
+    return { ok: false };
+  }
+}
+
 async function runCliMain() {
   const argv = process.argv.slice(2);
   const sub = argv[0] || '';
@@ -3027,6 +3077,34 @@ async function runCliMain() {
       envName: parseCliFlag(argv, '--env') || '',
       turnStartedAt: Number(parseCliFlag(argv, '--started')) || Date.now()
     });
+    const cfgCap = readJsonSafe(path.join(cfgDir, 'config.json'));
+    if (cfgCap && cfgCap.pairedKnown !== false && cfgCap.pcToken && cfgCap.deviceId && cfgCap.e2eeKey) {
+      const vs = loadVisualSnapshotLazy();
+      if (vs && typeof vs.probeWorkspaceDevPorts === 'function') {
+        await vs.probeWorkspaceDevPorts(cfgDir, wsPath).catch(() => null);
+      }
+    }
+    return;
+  }
+
+  if (sub === 'probe-ports') {
+    const sid = parseCliFlag(argv, '--sid') || '';
+    const prevCsv = parseCliFlag(argv, '--prev') || '';
+    const cfgProbe = readJsonSafe(path.join(cfgDir, 'config.json'));
+    if (!cfgProbe || cfgProbe.pairedKnown === false || !cfgProbe.pcToken || !cfgProbe.deviceId || !cfgProbe.e2eeKey) {
+      return;
+    }
+    const vs = loadVisualSnapshotLazy();
+    if (!vs || typeof vs.probeWorkspaceDevPorts !== 'function') return;
+    const probeOut = await vs.probeWorkspaceDevPorts(cfgDir, wsPath).catch(() => null);
+    if (!sid || !probeOut || !Array.isArray(probeOut.publicPorts) || probeOut.publicPorts.length === 0) return;
+    const nextCsv = probeOut.publicPorts.map((p) => Number(p.port)).sort((a, b) => a - b).join(',');
+    if (nextCsv && nextCsv !== prevCsv) {
+      await sendCatchUpCardPatchBestEffort(cfgDir, cfgProbe, cfgProbe.relayUrl, sid, {
+        devPorts: probeOut.publicPorts,
+        wsHash: probeOut.wsHash
+      });
+    }
     return;
   }
 
@@ -3044,7 +3122,15 @@ async function runCliMain() {
     });
 
     let cfg = readJsonSafe(path.join(cfgDir, 'config.json'));
-    const hasPairedCfg = () => Boolean(cfg && cfg.pcToken && cfg.deviceId && cfg.e2eeKey);
+    const hasPairedCfg = () => Boolean(cfg && cfg.pairedKnown !== false && cfg.pcToken && cfg.deviceId && cfg.e2eeKey);
+
+    let probeOut = null;
+    if (hasPairedCfg()) {
+      const vs = loadVisualSnapshotLazy();
+      if (vs && typeof vs.probeWorkspaceDevPorts === 'function') {
+        probeOut = await vs.probeWorkspaceDevPorts(cfgDir, wsPath).catch(() => null);
+      }
+    }
 
     let blobUploaded = false;
     if (preloadCloud && sealOut.ok && sealOut.status === 'ready' && hasPairedCfg()) {
@@ -3099,27 +3185,31 @@ async function runCliMain() {
     }
     if (!hasPairedCfg()) return;
 
+    const devPortsPatch = (probeOut && Array.isArray(probeOut.publicPorts) && probeOut.publicPorts.length > 0)
+      ? { devPorts: probeOut.publicPorts, wsHash: probeOut.wsHash }
+      : {};
+
     if (sealOut.ok && sealOut.status === 'ready') {
       if (preloadCloud && !blobUploaded) {
         await uploadStepBlobBestEffort(cfgDir, cfg, cfg.relayUrl, sealOut);
       }
       if (sid) {
-        await sendCatchUpCardPatchBestEffort(cfgDir, cfg, cfg.relayUrl, sid, {
+        await sendCatchUpCardPatchBestEffort(cfgDir, cfg, cfg.relayUrl, sid, Object.assign({
           checkpointId: sealOut.checkpointId,
           checkpointPending: false,
           diffMeta: sealOut.diffMeta
-        });
+        }, devPortsPatch));
         if (pollDoneMarkerFile) {
           try { fs.unlinkSync(pollDoneMarkerFile); } catch (_) {}
         }
       }
     } else if (sid) {
-      await sendCatchUpCardPatchBestEffort(cfgDir, cfg, cfg.relayUrl, sid, {
+      await sendCatchUpCardPatchBestEffort(cfgDir, cfg, cfg.relayUrl, sid, Object.assign({
         checkpointId: checkpointId || '',
         checkpointPending: false,
         checkpointFailed: true,
         checkpointFailureReason: sealOut.failureReason || 'capture_failed'
-      });
+      }, devPortsPatch));
       if (pollDoneMarkerFile) {
         try { fs.unlinkSync(pollDoneMarkerFile); } catch (_) {}
       }
@@ -3152,6 +3242,7 @@ module.exports = {
   reuseAfterAsNextBefore,
   sealTurn,
   spawnDetachedSealBg,
+  spawnDetachedPortProbePatch,
   undoStep,
   redoStep,
   pruneCheckpoints,

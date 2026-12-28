@@ -11,8 +11,8 @@ const phoneInbox = require('./phone-inbox');
 const recentWorkspaces = require('./recent-workspaces');
 const reactivationLedger = require('./reactivation-ledger');
 
-const HOOK_VERSION = '2.1.0';
-const HOOK_BUILD = 2100;
+const HOOK_VERSION = '2.1.1';
+const HOOK_BUILD = 2101;
 
 let coord = null;
 for (const cand of ['./multi-window-coord', '../lib/multi-window-coord', '../extension/lib/multi-window-coord']) {
@@ -42,6 +42,14 @@ let policyGuard = null;
 for (const cand of ['./policy-guard', '../hooks/policy-guard']) {
   try {
     policyGuard = require(cand);
+    break;
+  } catch (_) {}
+}
+
+let visualSnapshot = null;
+for (const cand of ['./visual-snapshot', '../hooks/visual-snapshot']) {
+  try {
+    visualSnapshot = require(cand);
     break;
   } catch (_) {}
 }
@@ -3238,6 +3246,20 @@ async function main(mainOpts = {}) {
       }
       if (guardTurnOut.envDriftMeta) cardPayload.envDriftMeta = guardTurnOut.envDriftMeta;
     }
+    let cachedDevPortsOut = null;
+    if (!isPreTool && ws && visualSnapshot && typeof visualSnapshot.readCachedDevPorts === 'function') {
+      try {
+        cachedDevPortsOut = visualSnapshot.readCachedDevPorts(cfgDirStop, ws);
+        if (cachedDevPortsOut && Array.isArray(cachedDevPortsOut.devPorts) && cachedDevPortsOut.devPorts.length > 0) {
+          cardPayload.devPorts = cachedDevPortsOut.devPorts;
+        }
+        if (cachedDevPortsOut && cachedDevPortsOut.wsHash) {
+          cardPayload.wsHash = cachedDevPortsOut.wsHash;
+        }
+      } catch (_) {
+        cachedDevPortsOut = null;
+      }
+    }
 
     const cardEnvelope = await e2ee.encryptJson(
       cfg.e2eeKey,
@@ -3329,6 +3351,19 @@ async function main(mainOpts = {}) {
           existingBgPid: sealRes.bgPid || 0
         });
       }
+    }
+    if (
+      !isPreTool &&
+      ws &&
+      stopEffectiveSid &&
+      stepCheckpoint &&
+      typeof stepCheckpoint.spawnDetachedPortProbePatch === 'function' &&
+      (!sealRes || sealRes.status !== 'pending')
+    ) {
+      stepCheckpoint.spawnDetachedPortProbePatch(cfgDirStop, ws, {
+        sid: stopEffectiveSid,
+        knownPorts: (cachedDevPortsOut && cachedDevPortsOut.devPorts) || []
+      });
     }
     const autoResolvedQueueId = Number(stopInit && stopInit.autoResolvedQueueId) || 0;
     const autoResolvedLeased = Boolean(stopInit && stopInit.leased && autoResolvedQueueId > 0);

@@ -11,8 +11,8 @@ const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 
-const HOOK_VERSION = '2.1.0';
-const HOOK_BUILD = 2100;
+const HOOK_VERSION = '2.1.1';
+const HOOK_BUILD = 2101;
 const REACTIVATION_FILENAME = 'reactivation-state.json';
 const REACTIVATION_LOCK_FILENAME = 'reactivation-state.lock';
 const MAX_REACTIVATION_CYCLES = 3;

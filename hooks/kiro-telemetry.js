@@ -9,8 +9,8 @@ const fs = require('fs');
 const path = require('path');
 const os = require('os');
 
-const HOOK_VERSION = '2.1.0';
-const HOOK_BUILD = 2100;
+const HOOK_VERSION = '2.1.1';
+const HOOK_BUILD = 2101;
 const MAX_TASKS_ITEMS = 25;
 const MAX_TASK_TITLE_LEN = 140;
 const MAX_SESSION_FILE_BYTES = 8 * 1024 * 1024;

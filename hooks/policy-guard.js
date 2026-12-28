@@ -20,8 +20,8 @@ const path = require('path');
 const crypto = require('crypto');
 const { spawn } = require('child_process');
 
-const HOOK_VERSION = '2.1.0';
-const HOOK_BUILD = 2100;
+const HOOK_VERSION = '2.1.1';
+const HOOK_BUILD = 2101;
 
 const REMOTE_SESSION_TTL_MS = 12 * 60 * 60 * 1000;
 const ENV_BASELINE_TTL_MS = 72 * 60 * 60 * 1000;

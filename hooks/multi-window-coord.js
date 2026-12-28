@@ -18,8 +18,8 @@ const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
 
-const HOOK_VERSION = '2.1.0';
-const HOOK_BUILD = 2100;
+const HOOK_VERSION = '2.1.1';
+const HOOK_BUILD = 2101;
 let recentWorkspaces = null;
 for (const cand of ['./recent-workspaces', '../hooks/recent-workspaces', '../../hooks/recent-workspaces']) {
   try {

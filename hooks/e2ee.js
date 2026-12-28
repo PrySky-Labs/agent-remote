@@ -4,8 +4,8 @@
  * Runs identically in Browser / Service Worker, Cloudflare Workers, and Node.js >= 18.
  * Zero external dependencies.
  */
-const HOOK_VERSION = '2.1.0';
-const HOOK_BUILD = 2100;
+const HOOK_VERSION = '2.1.1';
+const HOOK_BUILD = 2101;
 
 const E2EE_FACTORY = function () {
   function getCrypto() {
@@ -305,6 +305,85 @@ const E2EE_FACTORY = function () {
     }
   }
 
+  async function encryptBlobBytes(keyOrB64u, plainBytes, meta) {
+    if (!meta || typeof meta !== 'object') {
+      throw new E2EEError('INVALID_META', 'Missing binary blob encryption metadata');
+    }
+    let bytes = null;
+    if (plainBytes instanceof Uint8Array) {
+      bytes = plainBytes;
+    } else if (plainBytes instanceof ArrayBuffer) {
+      bytes = new Uint8Array(plainBytes);
+    } else if (ArrayBuffer.isView(plainBytes)) {
+      bytes = new Uint8Array(plainBytes.buffer, plainBytes.byteOffset, plainBytes.byteLength);
+    } else {
+      throw new E2EEError('INVALID_PLAINTEXT', 'Expected Uint8Array or ArrayBuffer');
+    }
+    const { deviceId, blobId, purpose = 'visual_snap' } = meta;
+    const key = await resolveCryptoKey(keyOrB64u);
+    const aad = buildBlobAad(deviceId, blobId, purpose);
+    const iv = randomBytes(12);
+    const c = getCrypto();
+    const ctBuf = await c.subtle.encrypt(
+      { name: 'AES-GCM', iv, additionalData: aad, tagLength: 128 },
+      key,
+      bytes
+    );
+    return {
+      v: 2,
+      kind: 'blob',
+      bid: blobId,
+      purp: purpose,
+      iv: base64UrlEncode(iv),
+      ct: base64UrlEncode(new Uint8Array(ctBuf))
+    };
+  }
+
+  async function decryptBlobBytes(keyOrB64u, envelope, meta) {
+    if (!envelope || typeof envelope !== 'object' || envelope.v !== 2 || envelope.kind !== 'blob') {
+      throw new E2EEError('INVALID_ENVELOPE', 'Unsupported or malformed E2EE binary blob envelope');
+    }
+    if (!meta || typeof meta !== 'object') {
+      throw new E2EEError('INVALID_META', 'Missing binary blob decryption metadata');
+    }
+    const { deviceId, expectedBlobId, expectedPurpose = 'visual_snap' } = meta;
+    const bid = typeof envelope.bid === 'string' ? envelope.bid : '';
+    const purp = typeof envelope.purp === 'string' ? envelope.purp : '';
+
+    if (expectedBlobId && bid !== expectedBlobId) {
+      throw new E2EEError('BLOB_ID_MISMATCH', 'Envelope blobId mismatch');
+    }
+    if (expectedPurpose && purp !== expectedPurpose) {
+      throw new E2EEError('AUTH_FAILED', 'Envelope purpose mismatch');
+    }
+
+    const iv = base64UrlDecode(envelope.iv);
+    if (iv.byteLength !== 12) {
+      throw new E2EEError('INVALID_IV', 'AES-GCM IV must be 12 bytes');
+    }
+    const ct = base64UrlDecode(envelope.ct);
+    if (ct.byteLength < 16) {
+      throw new E2EEError('INVALID_CIPHERTEXT', 'Ciphertext too short');
+    }
+
+    const key = await resolveCryptoKey(keyOrB64u);
+    const aad = buildBlobAad(deviceId, expectedBlobId || bid, expectedPurpose || purp);
+    const c = getCrypto();
+
+    let plainBuf;
+    try {
+      plainBuf = await c.subtle.decrypt(
+        { name: 'AES-GCM', iv, additionalData: aad, tagLength: 128 },
+        key,
+        ct
+      );
+    } catch (_) {
+      throw new E2EEError('AUTH_FAILED', 'AES-256-GCM binary blob authentication failed');
+    }
+
+    return new Uint8Array(plainBuf);
+  }
+
   function createReplayGuard(initialState = {}) {
     const map = new Map();
     if (initialState && typeof initialState === 'object') {
@@ -401,6 +480,8 @@ const E2EE_FACTORY = function () {
     decryptJson,
     encryptBlob,
     decryptBlob,
+    encryptBlobBytes,
+    decryptBlobBytes,
     createReplayGuard,
     buildPairFragment,
     buildPairUrl,

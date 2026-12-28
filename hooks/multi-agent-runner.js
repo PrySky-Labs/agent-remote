@@ -9,8 +9,8 @@ const crypto = require('crypto');
 const { spawn, execFile } = require('child_process');
 const { StringDecoder } = require('string_decoder');
 
-const HOOK_VERSION = '2.1.0';
-const HOOK_BUILD = 2100;
+const HOOK_VERSION = '2.1.1';
+const HOOK_BUILD = 2101;
 const IS_WIN = process.platform === 'win32';
 
 let stepCheckpoint = null;
@@ -25,6 +25,14 @@ let policyGuard = null;
 for (const cand of ['./policy-guard', '../hooks/policy-guard', '../../hooks/policy-guard']) {
   try {
     policyGuard = require(cand);
+    break;
+  } catch (_) {}
+}
+
+let visualSnapshot = null;
+for (const cand of ['./visual-snapshot', '../hooks/visual-snapshot', '../../hooks/visual-snapshot']) {
+  try {
+    visualSnapshot = require(cand);
     break;
   } catch (_) {}
 }
@@ -1654,6 +1662,8 @@ async function runAgentTaskCore(params = {}) {
     if (extra.guardStatus) outObj.guardStatus = extra.guardStatus;
     if (extra.guardAlert) outObj.guardAlert = extra.guardAlert;
     if (extra.envDriftMeta) outObj.envDriftMeta = extra.envDriftMeta;
+    if (Array.isArray(extra.devPorts) && extra.devPorts.length > 0) outObj.devPorts = extra.devPorts;
+    if (extra.wsHash) outObj.wsHash = extra.wsHash;
     return outObj;
   };
 
@@ -1729,6 +1739,15 @@ async function runAgentTaskCore(params = {}) {
           if (runnerCfg && runnerCfg.pcToken && runnerCfg.e2eeKey && typeof stepCheckpoint.uploadStepBlobBestEffort === 'function') {
             await stepCheckpoint.uploadStepBlobBestEffort(runnerCfgDir, runnerCfg, runnerCfg.relayUrl, sOut).catch(() => {});
           }
+        }
+      }
+      if (visualSnapshot && typeof visualSnapshot.probeWorkspaceDevPorts === 'function') {
+        const dpOut = await visualSnapshot.probeWorkspaceDevPorts(runnerCfgDir, realCwd).catch(() => null);
+        if (dpOut && Array.isArray(dpOut.publicPorts) && dpOut.publicPorts.length > 0) {
+          baseResult.devPorts = dpOut.publicPorts;
+        }
+        if (dpOut && dpOut.wsHash) {
+          baseResult.wsHash = dpOut.wsHash;
         }
       }
     } catch (_) {}
