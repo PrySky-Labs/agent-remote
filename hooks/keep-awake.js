@@ -22,8 +22,8 @@ const fs = require('fs');
 const path = require('path');
 const { spawn, execFile } = require('child_process');
 
-const HOOK_VERSION = '2.0.41';
-const HOOK_BUILD = 2041;
+const HOOK_VERSION = '2.1.0';
+const HOOK_BUILD = 2100;
 const DEFAULT_MAX_INACTIVITY_MS = 4 * 60 * 60 * 1000; // 4 hours
 const DEFAULT_MIN_BATTERY_PCT = 20;
 const BATTERY_POLL_MS = 60 * 1000;

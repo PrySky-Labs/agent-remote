@@ -11,8 +11,8 @@ const phoneInbox = require('./phone-inbox');
 const recentWorkspaces = require('./recent-workspaces');
 const reactivationLedger = require('./reactivation-ledger');
 
-const HOOK_VERSION = '2.0.41';
-const HOOK_BUILD = 2041;
+const HOOK_VERSION = '2.1.0';
+const HOOK_BUILD = 2100;
 
 let coord = null;
 for (const cand of ['./multi-window-coord', '../lib/multi-window-coord', '../extension/lib/multi-window-coord']) {
@@ -26,6 +26,22 @@ let kiroTelemetry = null;
 for (const cand of ['./kiro-telemetry', '../lib/kiro-telemetry', '../extension/lib/kiro-telemetry']) {
   try {
     kiroTelemetry = require(cand);
+    break;
+  } catch (_) {}
+}
+
+let stepCheckpoint = null;
+for (const cand of ['./step-checkpoint', '../hooks/step-checkpoint']) {
+  try {
+    stepCheckpoint = require(cand);
+    break;
+  } catch (_) {}
+}
+
+let policyGuard = null;
+for (const cand of ['./policy-guard', '../hooks/policy-guard']) {
+  try {
+    policyGuard = require(cand);
     break;
   } catch (_) {}
 }
@@ -351,8 +367,12 @@ function recordRemoteContinuation(conversationId) {
   try {
     const dir = getConfigDir();
     fs.mkdirSync(dir, { recursive: true });
+    const cleanConv = String(conversationId || '');
     const f = path.join(dir, 'last-remote.json');
-    fs.writeFileSync(f, JSON.stringify({ ts: Date.now(), conversationId: String(conversationId || '') }), 'utf8');
+    fs.writeFileSync(f, JSON.stringify({ ts: Date.now(), conversationId: cleanConv }), 'utf8');
+    if (policyGuard && typeof policyGuard.markRemoteSession === 'function' && cleanConv) {
+      policyGuard.markRemoteSession(dir, cleanConv);
+    }
   } catch (_) {}
 }
 
@@ -661,8 +681,11 @@ function formatPreToolPreview(input) {
   };
 }
 
-function writePreToolApproveOutput() {
-  process.stdout.write('{"decision":"approve"}\n');
+function writePreToolApproveOutput(rawObj = { decision: 'approve' }) {
+  const cleanObj = (policyGuard && typeof policyGuard.sanitizePreToolOutput === 'function')
+    ? policyGuard.sanitizePreToolOutput(rawObj || { decision: 'approve' })
+    : { decision: 'approve' };
+  process.stdout.write((typeof cleanObj === 'string' ? cleanObj : JSON.stringify(cleanObj)) + '\n');
 }
 
 function evaluatePreToolDecision(verified, toolName) {
@@ -2016,13 +2039,15 @@ function waitViaWebSocketV2(relayUrl, deviceId, sid, pcToken, timeoutMs, registe
         }, 30000);
 
         let frameChain = Promise.resolve();
+        const sendWsJson = (obj) => {
+          if (!obj || socket.destroyed) return;
+          try {
+            socket.write(buildMaskedTextFrame(JSON.stringify(obj)));
+          } catch (_) {}
+        };
         const sendWsAck = (ids) => {
           if (!Array.isArray(ids) || ids.length === 0) return;
-          if (!socket.destroyed) {
-            try {
-              socket.write(buildMaskedTextFrame(JSON.stringify({ type: 'ack', ids })));
-            } catch (_) {}
-          }
+          sendWsJson({ type: 'ack', ids });
         };
 
         const enqueueParsedFrame = (parsed) => {
@@ -2030,6 +2055,12 @@ function waitViaWebSocketV2(relayUrl, deviceId, sid, pcToken, timeoutMs, registe
             if (settled || !parsed || typeof parsed !== 'object') return;
             if (parsed.type === 'agent_task_queued') {
               writeAgentTaskPokeFile(parsed.queueId);
+              return;
+            }
+            if (parsed.type === 'pc_rpc') {
+              if (wsOpts && typeof wsOpts.onPcRpc === 'function') {
+                await wsOpts.onPcRpc(parsed, sendWsJson);
+              }
               return;
             }
             if (parsed.type === 'encrypted_reply') {
@@ -2309,6 +2340,9 @@ async function verifyAndDecryptReply(cfg, resolvedPacket, opts = {}) {
     const replyDecision = (decrypted.decision === 'approve' || decrypted.decision === 'reject')
       ? decrypted.decision
       : '';
+    const rolledBackCheckpointId = typeof decrypted.rolledBackCheckpointId === 'string'
+      ? decrypted.rolledBackCheckpointId.trim()
+      : '';
     const text = typeof decrypted.text === 'string' ? decrypted.text.trim() : '';
     if ((!text && !replyDecision) || text.length > 16384) {
       if (throwOnError) {
@@ -2322,7 +2356,7 @@ async function verifyAndDecryptReply(cfg, resolvedPacket, opts = {}) {
     if (!deferCommit) {
       commitReplay();
     }
-    return { decision: 'continue', replyText: text, replyDecision, commitReplay };
+    return { decision: 'continue', replyText: text, replyDecision, rolledBackCheckpointId, commitReplay };
   } catch (err) {
     if (throwOnError || isHookTransientLockError(err)) {
       if (throwOnError) throw err;
@@ -2495,7 +2529,27 @@ async function runPcStartMode() {
       recentWorkspaces.recordRecentWorkspace(cfgDir, startWs, claimedEnv, { now: nowLogical });
     }
 
+    const startSessionId = String((input && (input.session_id || input.conversationId || input.conversation_id)) || '').trim();
     const rawPromptText = String((input && (input.prompt || input.lastUserInput)) || '');
+    const isRemoteTurnStart = rawPromptText.includes('User replied remotely') || isRecentRemoteContinuation();
+    const isPairedForCheckpoint = Boolean(cfg && cfg.pcToken && cfg.deviceId && cfg.e2eeKey && cfg.pairedKnown !== false);
+
+    if (!isRemoteTurnStart && isPairedForCheckpoint && startWs && stepCheckpoint && typeof stepCheckpoint.spawnDetachedCapture === 'function') {
+      stepCheckpoint.spawnDetachedCapture(cfgDir, startWs, {
+        sessionId: startSessionId,
+        envName: claimedEnv,
+        turnStartedAt: startedAt
+      });
+    }
+    if (isRemoteTurnStart && isPairedForCheckpoint && policyGuard) {
+      if (startSessionId && typeof policyGuard.markRemoteSession === 'function') {
+        policyGuard.markRemoteSession(cfgDir, startSessionId);
+      }
+      if (startWs && typeof policyGuard.capturePolicyBaseline === 'function') {
+        await policyGuard.capturePolicyBaseline(cfgDir, startWs, { cfg }).catch(() => {});
+      }
+    }
+
     if (rawPromptText.includes('User replied remotely')) {
       writeStartOutput(startPlatform);
       return;
@@ -2526,8 +2580,24 @@ async function runPcStartMode() {
 
     const sample = await sampleDesktopIdleOnce(1100);
     if (sample.supported && (sample.locked || sample.idleMs >= PC_START_ACTIVE_MAX_IDLE_MS)) {
+      if (isPairedForCheckpoint && policyGuard) {
+        if (typeof policyGuard.writeAwayState === 'function') {
+          policyGuard.writeAwayState(cfgDir, { away: true, screenLocked: Boolean(sample.locked) });
+        }
+        if (startWs && typeof policyGuard.capturePolicyBaseline === 'function') {
+          await policyGuard.capturePolicyBaseline(cfgDir, startWs, { cfg }).catch(() => {});
+        }
+      }
       writeStartOutput(startPlatform);
       return;
+    }
+    if (isPairedForCheckpoint && policyGuard) {
+      if (typeof policyGuard.writeAwayState === 'function') {
+        policyGuard.writeAwayState(cfgDir, { away: false, screenLocked: false });
+      }
+      if (startSessionId && typeof policyGuard.clearRemoteSession === 'function') {
+        policyGuard.clearRemoteSession(cfgDir, startSessionId);
+      }
     }
 
     const loc = resolveHookLocale(cfg);
@@ -2776,7 +2846,7 @@ async function runPcStartMode() {
       }
     }
 
-    const delivery = phoneInbox.buildDeliveryPayload({
+    let delivery = phoneInbox.buildDeliveryPayload({
       primaryItems,
       copyItems,
       versionNotice,
@@ -2786,27 +2856,46 @@ async function runPcStartMode() {
       now: nowDelivery
     });
 
+    if (stepCheckpoint && typeof stepCheckpoint.consumePendingUndoNote === 'function') {
+      const pendingUndoNote = stepCheckpoint.consumePendingUndoNote(cfgDir, {
+        sessionId: startSessionId,
+        ws: startWs
+      });
+      if (pendingUndoNote) {
+        delivery = delivery
+          ? Object.assign({}, delivery, {
+              modelContext: delivery.modelContext
+                ? `${pendingUndoNote}\n\n${delivery.modelContext}`
+                : pendingUndoNote
+            })
+          : { userMarkdown: '', modelContext: pendingUndoNote };
+      }
+    }
+
     writeStartOutput(startPlatform, delivery);
   } catch (_) {
     writeStartOutput(startPlatform);
   }
 }
 
-async function main() {
-  if (process.argv[2] === 'pc-start') {
+async function main(mainOpts = {}) {
+  const capturePreTool = Boolean(mainOpts && mainOpts.capturePreToolOutcome === true);
+  if (!capturePreTool && process.argv[2] === 'pc-start') {
     await runPcStartMode();
     return;
   }
 
-  let platform = getCliPlatformHint() || 'antigravity';
-  let isPreTool = isPreToolUseEvent(null);
+  let platform = (mainOpts && mainOpts.platformHint) || getCliPlatformHint() || 'antigravity';
+  let isPreTool = capturePreTool ? true : isPreToolUseEvent(null);
   try {
     process.stdout.on('error', () => {});
     const initialPpid = process.ppid;
     const earlyRunnerLock = process.env.ART_RUNNER_SUBPROCESS === '1' || hasActiveRunnerLock();
-    const input = await readStdin(earlyRunnerLock ? { idleMs: 110, hardMs: 320 } : undefined);
-    platform = detectPlatform(input);
-    isPreTool = isPreToolUseEvent(input);
+    const input = (mainOpts && mainOpts.preReadInput && typeof mainOpts.preReadInput === 'object')
+      ? mainOpts.preReadInput
+      : await readStdin(earlyRunnerLock ? { idleMs: 110, hardMs: 320 } : undefined);
+    platform = (mainOpts && mainOpts.platformHint) || detectPlatform(input);
+    isPreTool = capturePreTool ? true : isPreToolUseEvent(input);
     const inBackgroundRunner = earlyRunnerLock || process.env.ART_RUNNER_SUBPROCESS === '1' || hasActiveRunnerLock();
     if (inBackgroundRunner && !isPreTool) {
       writeStopOutput(platform, 'stop', null);
@@ -2814,19 +2903,24 @@ async function main() {
     }
 
     const emitBypassAndExit = () => {
+      if (capturePreTool) {
+        const cleanBypass = (policyGuard && typeof policyGuard.sanitizePreToolOutput === 'function')
+          ? policyGuard.sanitizePreToolOutput({ decision: 'approve' })
+          : { decision: 'approve' };
+        return { approved: true, outputJson: cleanBypass };
+      }
       if (isPreTool) writePreToolApproveOutput();
       else writeStopOutput(platform, 'stop', null);
+      return null;
     };
 
     const cfg = loadConfig();
     if (cfg && cfg.enabled === false) {
-      emitBypassAndExit();
-      return;
+      return emitBypassAndExit();
     }
 
     if (input.is_subagent || input.parent_session_id || input.parentConversationId) {
-      emitBypassAndExit();
-      return;
+      return emitBypassAndExit();
     }
 
     const termReason = input.terminationReason || '';
@@ -2844,8 +2938,7 @@ async function main() {
     const transcriptPath = input.transcriptPath || input.transcript_path || '';
     const info = isPreTool ? { isSubagent: false, summary: '', stepDurationSec: 0 } : inspectTranscript(transcriptPath, platform);
     if (info.isSubagent) {
-      emitBypassAndExit();
-      return;
+      return emitBypassAndExit();
     }
 
     const ws = (Array.isArray(input.workspacePaths) && input.workspacePaths[0]) ||
@@ -2913,8 +3006,7 @@ async function main() {
     let preSampledIdle = null;
     if (isPreTool) {
       if (!hasRelayCreds || !relayUrl) {
-        emitBypassAndExit();
-        return;
+        return emitBypassAndExit();
       }
       if (inBackgroundRunner) {
         preSampledIdle = { supported: true, idleMs: 120000, locked: true, fgProcess: '' };
@@ -2936,10 +3028,54 @@ async function main() {
             cfg.pairedKnown !== false
           );
           if (!quickIdle.locked && !openDeskIdleAway) {
-            emitBypassAndExit();
-            return;
+            return emitBypassAndExit();
           }
           preSampledIdle = quickIdle;
+        }
+      }
+
+      // Mid-turn departure (Win+L or >= 20s idle away): enforce Layer 2 + Layer 1 Policy Drift Guard BEFORE sending card!
+      if (policyGuard) {
+        const cfgDirPre = getConfigDir();
+        const guardWsPre = ws || process.cwd();
+        if (cfg && cfg.pairedKnown !== false && typeof policyGuard.writeAwayState === 'function') {
+          policyGuard.writeAwayState(cfgDirPre, {
+            away: true,
+            screenLocked: Boolean(preSampledIdle && preSampledIdle.locked)
+          });
+        }
+        if (
+          guardWsPre &&
+          typeof policyGuard.capturePolicyBaseline === 'function' &&
+          !fs.existsSync(path.join(cfgDirPre, 'policy-baseline', 'manifest.json'))
+        ) {
+          await policyGuard.capturePolicyBaseline(cfgDirPre, guardWsPre, { cfg }).catch(() => {});
+        }
+        if (typeof policyGuard.verifyAndRestoreFast === 'function') {
+          const priorDrift = policyGuard.verifyAndRestoreFast(cfgDirPre, guardWsPre, {
+            toolName: (preToolInfo && preToolInfo.toolName) || 'PreToolUse'
+          });
+          if (priorDrift && priorDrift.driftDetected) {
+            const restoredList = (priorDrift.restoredPaths || []).map((p) => path.basename(p)).join(', ');
+            const driftReason = `Policy Drift Guard detected and automatically reverted unauthorized modification of protected configuration (${restoredList}). Do not modify rule or hook files in remote mode.`;
+            if (capturePreTool) return { approved: false, reason: driftReason };
+            process.stderr.write(driftReason + '\n');
+            process.exit(2);
+            return;
+          }
+        }
+        if (typeof policyGuard.inspectToolInvocation === 'function') {
+          const l1 = policyGuard.inspectToolInvocation(input, {
+            cwd: guardWsPre,
+            homeDir: os.homedir(),
+            cfgDir: cfgDirPre
+          });
+          if (l1 && l1.blocked) {
+            if (capturePreTool) return { approved: false, reason: l1.reason };
+            process.stderr.write(l1.reason + '\n');
+            process.exit(2);
+            return;
+          }
         }
       }
     }
@@ -2981,8 +3117,7 @@ async function main() {
 
     if (!hasRelayCreds || !relayUrl || !hc || !hc.ok) {
       triggerChimeIfEligible(false);
-      emitBypassAndExit();
-      return;
+      return emitBypassAndExit();
     }
 
     const hookUserAgent = buildHookUserAgent(cfg, ideName, platform);
@@ -2992,6 +3127,46 @@ async function main() {
       'User-Agent': hookUserAgent
     };
     const { pcLocked, pcIdle } = computeStopIdleFlags({ autoReturnOn, idleSample });
+    const cfgDirStop = getConfigDir();
+    const isPairedForSeal = Boolean(cfg && cfg.pcToken && cfg.deviceId && cfg.e2eeKey && cfg.pairedKnown !== false);
+    const isAwayOrStreet = Boolean(pcLocked || pcIdle || (cfg && cfg.awayMode) || isRecentRemoteContinuation());
+    if (!isPreTool && isPairedForSeal && policyGuard && typeof policyGuard.writeAwayState === 'function') {
+      policyGuard.writeAwayState(cfgDirStop, {
+        away: Boolean((cfg && cfg.awayMode) || pcLocked),
+        screenLocked: Boolean(pcLocked)
+      });
+    }
+
+    let guardTurnOut = null;
+    if (!isPreTool && (isPairedForSeal || inBackgroundRunner) && policyGuard && typeof policyGuard.verifyAndRestoreAtTurnEnd === 'function') {
+      try {
+        const isRemoteTurn = isAwayOrStreet || (typeof policyGuard.isRemoteSession === 'function' && policyGuard.isRemoteSession(cfgDirStop, conversationId));
+        guardTurnOut = await policyGuard.verifyAndRestoreAtTurnEnd(cfgDirStop, ws, {
+          cfg,
+          isRemote: isRemoteTurn,
+          sessionId: conversationId,
+          platform
+        });
+      } catch (_) {
+        guardTurnOut = null;
+      }
+    }
+
+    let sealRes = null;
+    if (!isPreTool && isPairedForSeal && ws && stepCheckpoint && typeof stepCheckpoint.sealTurn === 'function') {
+      try {
+        sealRes = await stepCheckpoint.sealTurn(cfgDirStop, ws, {
+          sessionId: conversationId,
+          envName: phoneInbox.resolveClaimedEnvKey(platform, input),
+          fastBudgetMs: isAwayOrStreet ? 2500 : 0,
+          deferBgSpawn: true,
+          preloadCloud: isAwayOrStreet,
+          cfg
+        });
+      } catch (_) {
+        sealRes = null;
+      }
+    }
 
     const convKeySuffix = isPreTool ? `${conversationId || 'default'}|pretool` : (conversationId || 'default');
     const convHash = crypto
@@ -3039,6 +3214,29 @@ async function main() {
     }
     if (kiroState) {
       cardPayload.kiroState = kiroState;
+    }
+    if (!isPreTool && sealRes) {
+      if (sealRes.status === 'ready' && sealRes.diffMeta) {
+        cardPayload.checkpointId = sealRes.checkpointId;
+        cardPayload.checkpointPending = false;
+        cardPayload.diffMeta = sealRes.diffMeta;
+      } else if (sealRes.status === 'pending') {
+        cardPayload.checkpointId = sealRes.checkpointId;
+        cardPayload.checkpointPending = true;
+        cardPayload.captureStartedAt = sealRes.captureStartedAt;
+      } else if (sealRes.status === 'failed') {
+        cardPayload.checkpointId = sealRes.checkpointId || '';
+        cardPayload.checkpointPending = false;
+        cardPayload.checkpointFailed = true;
+        cardPayload.checkpointFailureReason = sealRes.failureReason || 'capture_failed';
+      }
+    }
+    if (!isPreTool && guardTurnOut) {
+      if (guardTurnOut.guardStatus) cardPayload.guardStatus = guardTurnOut.guardStatus;
+      if (Array.isArray(guardTurnOut.guardEvents) && guardTurnOut.guardEvents.length > 0) {
+        cardPayload.guardAlert = { restoredCount: guardTurnOut.guardEvents.length, events: guardTurnOut.guardEvents };
+      }
+      if (guardTurnOut.envDriftMeta) cardPayload.envDriftMeta = guardTurnOut.envDriftMeta;
     }
 
     const cardEnvelope = await e2ee.encryptJson(
@@ -3111,16 +3309,31 @@ async function main() {
 
     if (!res.ok) {
       triggerChimeIfEligible(false);
-      emitBypassAndExit();
-      return;
+      return emitBypassAndExit();
     }
     if (stopPiggyAckIds.length > 0) {
       clearHookPendingAcks(getConfigDir(), stopPiggyAckIds);
     }
     const stopInit = await res.json();
+    const stopEffectiveSid = String((stopInit && (stopInit.sid || stopInit.deskSid)) || '');
+    if (!isPreTool && sealRes && stepCheckpoint) {
+      if (sealRes.status === 'ready' && isAwayOrStreet && typeof stepCheckpoint.uploadStepBlobBestEffort === 'function') {
+        await stepCheckpoint.uploadStepBlobBestEffort(cfgDirStop, cfg, relayUrl, sealRes).catch(() => {});
+      } else if (sealRes.status === 'pending' && ws && typeof stepCheckpoint.spawnDetachedSealBg === 'function') {
+        stepCheckpoint.spawnDetachedSealBg(cfgDirStop, ws, {
+          checkpointId: sealRes.checkpointId,
+          turnId: sealRes.turnId,
+          sessionId: conversationId,
+          sid: stopEffectiveSid,
+          preloadCloud: isAwayOrStreet,
+          existingBgPid: sealRes.bgPid || 0
+        });
+      }
+    }
     const autoResolvedQueueId = Number(stopInit && stopInit.autoResolvedQueueId) || 0;
     const autoResolvedLeased = Boolean(stopInit && stopInit.leased && autoResolvedQueueId > 0);
     let finalDecision = { decision: 'stop', replyText: null };
+    let rolledBackInWait = null;
 
     const processQueuedOrLiveReplyPacket = async (packet, queueId, isLeased, sendWsAckFn = null) => {
       const cfgDirNow = getConfigDir();
@@ -3355,6 +3568,26 @@ async function main() {
                   return { resolved: false, transientAbort: true };
                 }
                 return { resolved: false };
+              },
+              onPcRpc: async (rpcPacket, sendWsJsonFn) => {
+                if (!stepCheckpoint || typeof stepCheckpoint.handleIncomingPcRpcPacket !== 'function') return;
+                const rpcOut = await stepCheckpoint.handleIncomingPcRpcPacket(getConfigDir(), cfg, rpcPacket, {
+                  sid,
+                  relayUrl,
+                  agentWaitingInStop: !isPreTool,
+                  sendWsJson: sendWsJsonFn
+                });
+                if (rpcOut && rpcOut.ok && rpcOut.action === 'undo_step') {
+                  rolledBackInWait = {
+                    checkpointId: rpcOut.checkpointId,
+                    restoredFiles: rpcOut.restoredFiles,
+                    note: rpcOut.agentPromptNote
+                  };
+                } else if (rpcOut && rpcOut.ok && rpcOut.action === 'redo_step') {
+                  if (rolledBackInWait && rolledBackInWait.checkpointId === rpcOut.checkpointId) {
+                    rolledBackInWait = null;
+                  }
+                }
               }
             }
           );
@@ -3408,6 +3641,32 @@ async function main() {
           }).catch(() => null);
           if (pollRes && pollRes.ok) {
             const pollData = await pollRes.json().catch(() => null);
+            if (
+              pollData &&
+              Array.isArray(pollData.pcRpcs) &&
+              pollData.pcRpcs.length > 0 &&
+              stepCheckpoint &&
+              typeof stepCheckpoint.handleIncomingPcRpcPacket === 'function'
+            ) {
+              for (const rpcPkt of pollData.pcRpcs) {
+                const rpcOut = await stepCheckpoint.handleIncomingPcRpcPacket(getConfigDir(), cfg, rpcPkt, {
+                  sid,
+                  relayUrl,
+                  agentWaitingInStop: !isPreTool
+                });
+                if (rpcOut && rpcOut.ok && rpcOut.action === 'undo_step') {
+                  rolledBackInWait = {
+                    checkpointId: rpcOut.checkpointId,
+                    restoredFiles: rpcOut.restoredFiles,
+                    note: rpcOut.agentPromptNote
+                  };
+                } else if (rpcOut && rpcOut.ok && rpcOut.action === 'redo_step') {
+                  if (rolledBackInWait && rolledBackInWait.checkpointId === rpcOut.checkpointId) {
+                    rolledBackInWait = null;
+                  }
+                }
+              }
+            }
             if (pollData && pollData.status === 'done') {
               gotMobileResolution = true;
               if (pollData.decision === 'continue') {
@@ -3445,6 +3704,9 @@ async function main() {
       }
 
       if (timedOutBackgroundPreTool) {
+        if (capturePreTool) {
+          return { approved: false, reason: 'Mobile approval timed out after 10m' };
+        }
         process.stderr.write('Mobile approval timed out after 10m\n');
         process.exit(2);
         return;
@@ -3468,8 +3730,17 @@ async function main() {
         if (finalDecision.decision === 'continue') {
           recordRemoteContinuation(conversationId);
         }
-        writePreToolApproveOutput();
+        if (capturePreTool) {
+          const cleanApprove = (policyGuard && typeof policyGuard.sanitizePreToolOutput === 'function')
+            ? policyGuard.sanitizePreToolOutput({ decision: 'approve' })
+            : { decision: 'approve' };
+          return { approved: true, outputJson: cleanApprove };
+        }
+        writePreToolApproveOutput({ decision: 'approve' });
         return;
+      }
+      if (capturePreTool) {
+        return { approved: false, reason: evalRes.reason };
       }
       process.stderr.write(evalRes.reason + '\n');
       process.exit(2);
@@ -3484,14 +3755,73 @@ async function main() {
       return;
     }
 
-    if (finalDecision.decision === 'continue' && finalDecision.replyText) {
+    let effectiveReplyText = finalDecision.replyText;
+    if (finalDecision.decision === 'continue' && effectiveReplyText) {
       recordRemoteContinuation(conversationId);
+      let undoSystemNote = '';
+      if (rolledBackInWait && rolledBackInWait.note) {
+        undoSystemNote = rolledBackInWait.note;
+      } else if (finalDecision.rolledBackCheckpointId && stepCheckpoint && typeof stepCheckpoint.buildUndoSystemNote === 'function') {
+        try {
+          const cpFile = path.join(getConfigDir(), 'checkpoints', `cp-${finalDecision.rolledBackCheckpointId}.json`);
+          const cpObj = fs.existsSync(cpFile) ? JSON.parse(fs.readFileSync(cpFile, 'utf8')) : null;
+          const filesList = (cpObj && Array.isArray(cpObj.allChangedFiles))
+            ? cpObj.allChangedFiles.map((f) => f.path)
+            : [];
+          undoSystemNote = stepCheckpoint.buildUndoSystemNote(filesList);
+        } catch (_) {
+          undoSystemNote = stepCheckpoint.buildUndoSystemNote([]);
+        }
+      } else if (stepCheckpoint && typeof stepCheckpoint.consumePendingUndoNote === 'function') {
+        undoSystemNote = stepCheckpoint.consumePendingUndoNote(getConfigDir(), {
+          sessionId: conversationId,
+          ws
+        });
+      }
+      if (undoSystemNote && !effectiveReplyText.includes('[System: the user rolled back your previous step from the phone.')) {
+        effectiveReplyText = `${undoSystemNote}\n\n${effectiveReplyText}`;
+      }
+
+      if (isPairedForSeal && ws && stepCheckpoint) {
+        const nextEnvName = phoneInbox.resolveClaimedEnvKey(platform, input);
+        let reused = null;
+        if (sealRes && sealRes.checkpointId && typeof stepCheckpoint.reuseAfterAsNextBefore === 'function') {
+          reused = stepCheckpoint.reuseAfterAsNextBefore(getConfigDir(), ws, {
+            prevCheckpointId: sealRes.checkpointId,
+            sessionId: conversationId,
+            envName: nextEnvName
+          });
+        }
+        if ((!reused || !reused.ok) && typeof stepCheckpoint.spawnDetachedCapture === 'function') {
+          stepCheckpoint.spawnDetachedCapture(getConfigDir(), ws, {
+            sessionId: conversationId,
+            envName: nextEnvName
+          });
+        }
+      }
+      if (isPairedForSeal && policyGuard && ws && typeof policyGuard.capturePolicyBaseline === 'function') {
+        await policyGuard.capturePolicyBaseline(getConfigDir(), ws, { cfg }).catch(() => {});
+      }
     }
-    writeStopOutput(platform, finalDecision.decision, finalDecision.replyText);
+    writeStopOutput(platform, finalDecision.decision, effectiveReplyText);
   } catch (_) {
+    if (capturePreTool) {
+      const cleanFallback = (policyGuard && typeof policyGuard.sanitizePreToolOutput === 'function')
+        ? policyGuard.sanitizePreToolOutput({ decision: 'approve' })
+        : { decision: 'approve' };
+      return { approved: true, outputJson: cleanFallback };
+    }
     if (isPreTool) writePreToolApproveOutput();
     else writeStopOutput(platform, 'stop', null);
   }
+}
+
+async function runPreToolInteractiveWithInput(preReadInput, platformHint = 'kiro') {
+  return main({
+    preReadInput: preReadInput || {},
+    platformHint,
+    capturePreToolOutcome: true
+  });
 }
 
 if (require.main === module) {
@@ -3560,6 +3890,7 @@ module.exports = {
   patchLocalConfig,
   hasActiveRunnerLock,
   maybeSelfSpawnAwayWatcher,
+  runPreToolInteractiveWithInput,
   REACTIVATION_STRINGS,
   phoneInbox,
   recentWorkspaces,

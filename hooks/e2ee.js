@@ -4,8 +4,8 @@
  * Runs identically in Browser / Service Worker, Cloudflare Workers, and Node.js >= 18.
  * Zero external dependencies.
  */
-const HOOK_VERSION = '2.0.41';
-const HOOK_BUILD = 2041;
+const HOOK_VERSION = '2.1.0';
+const HOOK_BUILD = 2100;
 
 const E2EE_FACTORY = function () {
   function getCrypto() {
@@ -101,6 +101,17 @@ const E2EE_FACTORY = function () {
 
   function buildAad(deviceId, direction, seq, senderId = '') {
     return encoder.encode(buildAadString(deviceId, direction, seq, senderId));
+  }
+
+  function buildBlobAadString(deviceId, blobId, purpose = 'step_diff') {
+    assertSafeTokenField(deviceId, 'deviceId');
+    assertSafeTokenField(blobId, 'blobId');
+    assertSafeTokenField(purpose, 'purpose');
+    return `v2-blob|${deviceId}|${blobId}|${purpose}`;
+  }
+
+  function buildBlobAad(deviceId, blobId, purpose = 'step_diff') {
+    return encoder.encode(buildBlobAadString(deviceId, blobId, purpose));
   }
 
   async function importKey(keyBase64Url, opts = {}) {
@@ -220,6 +231,80 @@ const E2EE_FACTORY = function () {
     return parsed;
   }
 
+  async function encryptBlob(keyOrB64u, payloadObj, meta) {
+    if (!meta || typeof meta !== 'object') {
+      throw new E2EEError('INVALID_META', 'Missing blob encryption metadata');
+    }
+    const { deviceId, blobId, purpose = 'step_diff' } = meta;
+    const key = await resolveCryptoKey(keyOrB64u);
+    const aad = buildBlobAad(deviceId, blobId, purpose);
+    const iv = randomBytes(12);
+    const plaintext = encoder.encode(JSON.stringify(payloadObj));
+    const c = getCrypto();
+    const ctBuf = await c.subtle.encrypt(
+      { name: 'AES-GCM', iv, additionalData: aad, tagLength: 128 },
+      key,
+      plaintext
+    );
+    return {
+      v: 2,
+      kind: 'blob',
+      bid: blobId,
+      purp: purpose,
+      iv: base64UrlEncode(iv),
+      ct: base64UrlEncode(new Uint8Array(ctBuf))
+    };
+  }
+
+  async function decryptBlob(keyOrB64u, envelope, meta) {
+    if (!envelope || typeof envelope !== 'object' || envelope.v !== 2 || envelope.kind !== 'blob') {
+      throw new E2EEError('INVALID_ENVELOPE', 'Unsupported or malformed E2EE blob envelope');
+    }
+    if (!meta || typeof meta !== 'object') {
+      throw new E2EEError('INVALID_META', 'Missing blob decryption metadata');
+    }
+    const { deviceId, expectedBlobId, expectedPurpose = 'step_diff' } = meta;
+    const bid = typeof envelope.bid === 'string' ? envelope.bid : '';
+    const purp = typeof envelope.purp === 'string' ? envelope.purp : '';
+
+    if (expectedBlobId && bid !== expectedBlobId) {
+      throw new E2EEError('BLOB_ID_MISMATCH', 'Envelope blobId mismatch');
+    }
+    if (expectedPurpose && purp !== expectedPurpose) {
+      throw new E2EEError('AUTH_FAILED', 'Envelope purpose mismatch');
+    }
+
+    const iv = base64UrlDecode(envelope.iv);
+    if (iv.byteLength !== 12) {
+      throw new E2EEError('INVALID_IV', 'AES-GCM IV must be 12 bytes');
+    }
+    const ct = base64UrlDecode(envelope.ct);
+    if (ct.byteLength < 17) {
+      throw new E2EEError('INVALID_CIPHERTEXT', 'Ciphertext too short');
+    }
+
+    const key = await resolveCryptoKey(keyOrB64u);
+    const aad = buildBlobAad(deviceId, expectedBlobId || bid, expectedPurpose || purp);
+    const c = getCrypto();
+
+    let plainBuf;
+    try {
+      plainBuf = await c.subtle.decrypt(
+        { name: 'AES-GCM', iv, additionalData: aad, tagLength: 128 },
+        key,
+        ct
+      );
+    } catch (_) {
+      throw new E2EEError('AUTH_FAILED', 'AES-256-GCM blob authentication failed');
+    }
+
+    try {
+      return JSON.parse(decoder.decode(new Uint8Array(plainBuf)));
+    } catch (_) {
+      throw new E2EEError('INVALID_JSON', 'Decrypted blob payload is not valid JSON');
+    }
+  }
+
   function createReplayGuard(initialState = {}) {
     const map = new Map();
     if (initialState && typeof initialState === 'object') {
@@ -309,9 +394,13 @@ const E2EE_FACTORY = function () {
     generateIdBase64Url,
     buildAadString,
     buildAad,
+    buildBlobAadString,
+    buildBlobAad,
     importKey,
     encryptJson,
     decryptJson,
+    encryptBlob,
+    decryptBlob,
     createReplayGuard,
     buildPairFragment,
     buildPairUrl,

@@ -1,6 +1,6 @@
 {
-  "_version": "2.0.41",
-  "_build": 2041,
+  "_version": "2.1.0",
+  "_build": 2100,
   "holdNotice": {
     "en": { "held": "Agent is waiting for your reply on the phone", "btn": "Answer here on PC", "stopHint": "To answer on PC, press Stop in the agent chat." },
     "ru": { "held": "Агент ждёт вашего ответа на телефоне", "btn": "Ответить здесь, на ПК", "stopHint": "Чтобы ответить на ПК, нажмите «Стоп» в чате агента." },

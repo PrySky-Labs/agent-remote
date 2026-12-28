@@ -2,6 +2,11 @@
 
 All notable updates to the open-source **Agent Remote — Coding from Phone** client bridge by **[PrySky Labs](https://prysky.com)** are documented here.
 
+## [2.1.0] — 2026-12-28
+- Added **Encrypted Step File Summary & On-Demand Color Diff**: inspect modified file chips (`+added / -removed`) directly on each completed mobile step card and pull syntax-colored step changes on demand with automatic secret redaction.
+- Added **Two-Tap Step Rollback (`Undo step` / `Redo step`)**: safely revert an unwanted agent step from your phone without modifying your project's own `.git` history, guarded against overwriting manual desktop edits, and dictate a fresh instruction immediately.
+- Added **Policy Drift Guard**: protects local agent rule, permission, and hook configuration files against unauthorized agent changes during remote sessions, plus key-only `.env` change alerts with one-tap **Keep** or **Revert** controls.
+
 ## [2.0.40] — 2026-12-26
 - Added **Autonomous Background Receiver** (optional consent checkbox during QR pairing, with one-click **Turn Off** anytime): receives and executes encrypted mobile coding tasks even when all code editor windows are closed (`Google Antigravity CLI`, `Claude Code`, `OpenAI Codex`, `Gemini CLI`, `OpenCode`, `GitHub Copilot CLI`, or local `Ollama`), preventing unintended double-execution when you return to your PC.
 - Added **Instant Workstation Sleep & Power Status** in the mobile console with a 72-hour offline queue, a built-in **Remote Wake & Cold-Start Guide**, and indefinite AC-power sleep hold (`Keep-Awake` auto-releases on battery below `20%` or after `4 hours` of phone inactivity).

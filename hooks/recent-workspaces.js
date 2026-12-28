@@ -13,8 +13,8 @@ const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
 
-const HOOK_VERSION = '2.0.41';
-const HOOK_BUILD = 2041;
+const HOOK_VERSION = '2.1.0';
+const HOOK_BUILD = 2100;
 const MAX_RECENT_WORKSPACES = 15;
 const RECENT_WORKSPACES_FILENAME = 'recent-workspaces.json';
 const RECENT_WORKSPACES_LOCK_FILENAME = 'recent-workspaces.lock';

@@ -56,6 +56,10 @@ const reactivationLedger = requireSiblingOrFallback(['./reactivation-ledger']);
 const runner = requireSiblingOrFallback(['./multi-agent-runner', '../lib/multi-agent-runner', '../extension/lib/multi-agent-runner']);
 const coord = requireSiblingOrFallback(['./multi-window-coord', '../lib/multi-window-coord', '../extension/lib/multi-window-coord']);
 const keepAwakeLib = requireSiblingOrFallback(['./keep-awake', '../lib/keep-awake', '../extension/lib/keep-awake']);
+let stepCheckpoint = null;
+try { stepCheckpoint = requireSiblingOrFallback(['./step-checkpoint']); } catch (_) {}
+let policyGuard = null;
+try { policyGuard = requireSiblingOrFallback(['./policy-guard']); } catch (_) {}
 
 let HOOK_I18N = null;
 try {
@@ -64,8 +68,8 @@ try {
   HOOK_I18N = {};
 }
 
-const HOOK_VERSION = '2.0.41';
-const HOOK_BUILD = 2041;
+const HOOK_VERSION = '2.1.0';
+const HOOK_BUILD = 2100;
 const DEFAULT_RELAY_URL = 'https://remote.prysky.com';
 const PING_INTERVAL_MS = 50 * 1000;
 const HOOK_MANIFEST_CHECK_MS = 6 * 60 * 60 * 1000;
@@ -80,6 +84,8 @@ const BOOT_CLOCK_JITTER_MS = 5000;
 const HOT_RELOAD_WATCHED_FILES = [
   'away-watcher.js',
   'phone-inbox.js',
+  'step-checkpoint.js',
+  'policy-guard.js',
   'multi-agent-runner.js',
   'multi-window-coord.js',
   'keep-awake.js'
@@ -525,6 +531,15 @@ function connectWatcherWebSocket({ relayUrl, deviceId, pcToken, onAuthOk, onMess
   req.end();
 
   return {
+    sendJson: (obj) => {
+      if (closed || !socket || !obj) return false;
+      try {
+        socket.write(buildMaskedWsFrame(0x1, JSON.stringify(obj)));
+        return true;
+      } catch (_) {
+        return false;
+      }
+    },
     sendCloseAndEnd: () => {
       return new Promise((resolve) => {
         if (closed || !socket) {
@@ -1017,7 +1032,24 @@ async function runWatcherDaemon() {
     }
   }
 
-  async function postWatcherRunnerCard({ projectName, agentLabel, agentShort, agentId, wsId, topic, summary, durationSec, sessionId, isCrossCheck, isError }) {
+  async function postWatcherRunnerCard({
+    projectName,
+    agentLabel,
+    agentShort,
+    agentId,
+    wsId,
+    topic,
+    summary,
+    durationSec,
+    sessionId,
+    isCrossCheck,
+    isError,
+    checkpointId,
+    diffMeta,
+    guardStatus,
+    guardAlert,
+    envDriftMeta
+  }) {
     const cardSeq = coord.nextLockedWatcherOutSeq(cfgDir);
     const pushSeq = coord.nextLockedWatcherOutSeq(cfgDir);
     const cardStatus = isError ? 'runner_error' : (isCrossCheck ? 'cross_check' : 'runner_done');
@@ -1039,6 +1071,11 @@ async function runWatcherDaemon() {
     if (sessionId) {
       cardPayload.runnerSessionId = sessionId;
     }
+    if (checkpointId) cardPayload.checkpointId = checkpointId;
+    if (diffMeta) cardPayload.diffMeta = diffMeta;
+    if (guardStatus) cardPayload.guardStatus = guardStatus;
+    if (guardAlert) cardPayload.guardAlert = guardAlert;
+    if (envDriftMeta) cardPayload.envDriftMeta = envDriftMeta;
 
     const cardEnvelope = await e2ee.encryptJson(cfg.e2eeKey, cardPayload, {
       deviceId: cfg.deviceId,
@@ -1429,7 +1466,12 @@ async function runWatcherDaemon() {
             durationSec: runRes.durationSec,
             sessionId: runRes.sessionId,
             isCrossCheck: taskKind === 'cross_check',
-            isError: !runRes.ok
+            isError: !runRes.ok,
+            checkpointId: runRes.checkpointId,
+            diffMeta: runRes.diffMeta,
+            guardStatus: runRes.guardStatus,
+            guardAlert: runRes.guardAlert,
+            envDriftMeta: runRes.envDriftMeta
           });
 
           if (queueId > 0 && taskKind !== 'cross_check') {
@@ -1708,7 +1750,12 @@ async function runWatcherDaemon() {
               durationSec: runRes.durationSec,
               sessionId: runRes.sessionId,
               isCrossCheck: false,
-              isError: !runRes.ok
+              isError: !runRes.ok,
+              checkpointId: runRes.checkpointId,
+              diffMeta: runRes.diffMeta,
+              guardStatus: runRes.guardStatus,
+              guardAlert: runRes.guardAlert,
+              envDriftMeta: runRes.envDriftMeta
             });
 
             phoneInbox.updateClaimedItemStatus(cfgDir, queueId, {
@@ -1802,6 +1849,18 @@ async function runWatcherDaemon() {
           if (!coord.isClassicIdeOpen(cfgDir)) {
             drainPendingPromptLane({ immediate: false }).catch(() => {});
           }
+        } else if (msg.type === 'pc_rpc' && stepCheckpoint && typeof stepCheckpoint.handleIncomingPcRpcPacket === 'function') {
+          (async () => {
+            if (coord.isClassicIdeOpen(cfgDir)) {
+              await new Promise((r) => setTimeout(r, 250));
+            }
+            if (shuttingDown) return;
+            const liveCfg = readJsonSafe(path.join(cfgDir, 'config.json')) || cfg;
+            await stepCheckpoint.handleIncomingPcRpcPacket(cfgDir, liveCfg, msg, {
+              relayUrl,
+              sendWsJson: (outObj) => activeWs && typeof activeWs.sendJson === 'function' && activeWs.sendJson(outObj)
+            });
+          })().catch(() => {});
         }
       },
       onClose: (reason) => {
