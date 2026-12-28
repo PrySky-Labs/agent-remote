@@ -11,6 +11,17 @@ const phoneInbox = require('./phone-inbox');
 const recentWorkspaces = require('./recent-workspaces');
 const reactivationLedger = require('./reactivation-ledger');
 
+const HOOK_VERSION = '2.0.41';
+const HOOK_BUILD = 2041;
+
+let coord = null;
+for (const cand of ['./multi-window-coord', '../lib/multi-window-coord', '../extension/lib/multi-window-coord']) {
+  try {
+    coord = require(cand);
+    break;
+  } catch (_) {}
+}
+
 let kiroTelemetry = null;
 for (const cand of ['./kiro-telemetry', '../lib/kiro-telemetry', '../extension/lib/kiro-telemetry']) {
   try {
@@ -684,15 +695,18 @@ function evaluatePreToolDecision(verified, toolName) {
 function resolveRunningHookVersion() {
   const override = String(process.env.ART_TEST_HOOK_VERSION || '').trim();
   if (override) return override;
-  return phoneInbox.HOOK_VERSION || '2.0.39';
+  return phoneInbox.HOOK_VERSION || HOOK_VERSION;
 }
 
 function buildHookUserAgent(cfg, fallbackIdeName, platform, extraSuffix = '') {
   const hookVer = resolveRunningHookVersion();
   const cfgVer = String((cfg && cfg.extVersion) || '').replace(/[^0-9A-Za-z._-]/g, '');
   const chosenVer = (cfgVer && phoneInbox.compareSemver(cfgVer, hookVer) > 0) ? cfgVer : hookVer;
-  const ver = String(chosenVer || '2.0.39').replace(/[^0-9A-Za-z._-]/g, '') || '2.0.39';
+  const ver = String(chosenVer || HOOK_VERSION).replace(/[^0-9A-Za-z._-]/g, '') || HOOK_VERSION;
   const app = String((cfg && cfg.ideAppName) || fallbackIdeName || 'IDE').replace(/[();]/g, '').trim() || 'IDE';
+  if (cfg && cfg.telemetryEnabled === false) {
+    return `PRYSKY-Studio-AgentRemote/${ver} (${app})`;
+  }
   const ed = String((cfg && cfg.edition) || (platform === 'kiro' ? 'kiro' : 'intl')).replace(/[^0-9A-Za-z_-]/g, '') || 'intl';
   const st = (cfg && cfg.store === 'ms') ? 'ms' : 'ovsx';
   const coh = (cfg && (cfg.cohort === 'd0' || cfg.cohort === 'legacy' || cfg.cohort === 'ret')) ? cfg.cohort : 'ret';
@@ -1800,18 +1814,161 @@ function spawnDeskChimeDetached(projectName, topic, opts = {}) {
 
 function buildMaskedTextFrame(str) {
   const payload = Buffer.from(str, 'utf8');
+  const len = payload.length;
   const mask = crypto.randomBytes(4);
-  const header = Buffer.from([0x81, 0x80 | payload.length]);
-  const masked = Buffer.alloc(payload.length);
-  for (let i = 0; i < payload.length; i++) masked[i] = payload[i] ^ mask[i & 3];
-  return Buffer.concat([header, mask, masked]);
+  let header;
+  if (len < 126) {
+    header = Buffer.alloc(6);
+    header[0] = 0x81;
+    header[1] = 0x80 | len;
+    mask.copy(header, 2);
+  } else {
+    header = Buffer.alloc(8);
+    header[0] = 0x81;
+    header[1] = 0x80 | 126;
+    header.writeUInt16BE(len, 2);
+    mask.copy(header, 4);
+  }
+  const masked = Buffer.alloc(len);
+  for (let i = 0; i < len; i++) masked[i] = payload[i] ^ mask[i & 3];
+  return Buffer.concat([header, masked]);
 }
 
-function waitViaWebSocketV2(relayUrl, deviceId, sid, pcToken, timeoutMs, registerCancel) {
+function readHookPendingAcks(cfgDir = getConfigDir()) {
+  if (coord && typeof coord.readPendingAcks === 'function') {
+    return coord.readPendingAcks(cfgDir);
+  }
+  try {
+    const f = path.join(cfgDir, 'pending-acks.json');
+    if (!fs.existsSync(f)) return [];
+    const parsed = JSON.parse(fs.readFileSync(f, 'utf8'));
+    return Array.isArray(parsed && parsed.ids)
+      ? parsed.ids.map((n) => Number(n) || 0).filter((n) => n > 0)
+      : [];
+  } catch (_) {
+    return [];
+  }
+}
+
+function recordHookPendingAcks(cfgDir, ids) {
+  const clean = Array.isArray(ids)
+    ? ids.map((n) => Number(n) || 0).filter((n) => n > 0)
+    : [];
+  if (clean.length === 0) return readHookPendingAcks(cfgDir);
+  if (coord && typeof coord.recordPendingAcks === 'function') {
+    return coord.recordPendingAcks(cfgDir, clean);
+  }
+  try {
+    const prev = readHookPendingAcks(cfgDir);
+    const merged = Array.from(new Set([...prev, ...clean])).slice(-100);
+    phoneInbox.writeAtomicSync(path.join(cfgDir, 'pending-acks.json'), JSON.stringify({ ids: merged, updatedAt: Date.now() }) + '\n');
+    return merged;
+  } catch (_) {
+    return clean;
+  }
+}
+
+function clearHookPendingAcks(cfgDir, ids) {
+  const clean = Array.isArray(ids)
+    ? ids.map((n) => Number(n) || 0).filter((n) => n > 0)
+    : [];
+  if (clean.length === 0) return;
+  if (coord && typeof coord.clearPendingAcks === 'function') {
+    coord.clearPendingAcks(cfgDir, clean);
+    return;
+  }
+  try {
+    const f = path.join(cfgDir, 'pending-acks.json');
+    if (!fs.existsSync(f)) return;
+    const remSet = new Set(clean);
+    const rem = readHookPendingAcks(cfgDir).filter((id) => !remSet.has(id));
+    if (rem.length === 0) fs.unlinkSync(f);
+    else phoneInbox.writeAtomicSync(f, JSON.stringify({ ids: rem, updatedAt: Date.now() }) + '\n');
+  } catch (_) {}
+}
+
+async function sendHookAckHttp(relayUrl, pcToken, baseUa, cfgDir, ids, timeoutMs = 1200) {
+  const allIds = recordHookPendingAcks(cfgDir, ids);
+  if (!allIds.length || !relayUrl || !pcToken) return false;
+  if (timeoutMs < 80) return false;
+  const res = await postJsonBounded(
+    `${relayUrl}/v2/pc/ack`,
+    {
+      'Content-Type': 'application/json',
+      'Authorization': `Bearer ${pcToken}`,
+      'User-Agent': baseUa || 'PRYSKY-Studio-AgentRemote'
+    },
+    { ids: allIds },
+    timeoutMs
+  );
+  if (res && res.ok) {
+    clearHookPendingAcks(cfgDir, allIds);
+    return true;
+  }
+  return false;
+}
+
+const seenWsReplyQueueIdsMem = new Set();
+
+function hasSeenWsReplyQueueId(cfgDir, qid) {
+  const n = Number(qid) || 0;
+  if (n <= 0) return false;
+  if (seenWsReplyQueueIdsMem.has(n)) return true;
+  if (typeof phoneInbox.hasClaimedQueueId === 'function' && phoneInbox.hasClaimedQueueId(cfgDir, n)) {
+    seenWsReplyQueueIdsMem.add(n);
+    return true;
+  }
+  try {
+    const f = path.join(cfgDir, 'ws-acked-ids.json');
+    if (!fs.existsSync(f)) return false;
+    const parsed = JSON.parse(fs.readFileSync(f, 'utf8'));
+    if (Array.isArray(parsed && parsed.ids) && parsed.ids.includes(n)) {
+      seenWsReplyQueueIdsMem.add(n);
+      return true;
+    }
+  } catch (_) {}
+  return false;
+}
+
+function markSeenWsReplyQueueId(cfgDir, qid) {
+  const n = Number(qid) || 0;
+  if (n <= 0) return;
+  seenWsReplyQueueIdsMem.add(n);
+  try {
+    const f = path.join(cfgDir, 'ws-acked-ids.json');
+    let prev = [];
+    if (fs.existsSync(f)) {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(f, 'utf8'));
+        if (Array.isArray(parsed && parsed.ids)) prev = parsed.ids;
+      } catch (_) {}
+    }
+    const merged = Array.from(new Set([...prev, n])).slice(-100);
+    phoneInbox.writeAtomicSync(f, JSON.stringify({ ids: merged, updatedAt: Date.now() }) + '\n');
+  } catch (_) {}
+}
+
+function isHookTransientLockError(err) {
+  if (coord && typeof coord.isTransientLockError === 'function') {
+    return coord.isTransientLockError(err);
+  }
+  if (!err) return false;
+  const code = typeof err.code === 'string' ? err.code : '';
+  if (code === 'LOCK_TIMEOUT' || code === 'EBUSY' || code === 'EPERM' || code === 'EACCES' || code === 'EAGAIN') {
+    return true;
+  }
+  return /Lock timeout/i.test(String(err.message || err || ''));
+}
+
+function waitViaWebSocketV2(relayUrl, deviceId, sid, pcToken, timeoutMs, registerCancel, wsOpts = {}) {
   return new Promise(resolve => {
     let settled = false;
     let activeSock = null;
     let pingTimer = null;
+    const cfgDir = getConfigDir();
+    const onEncryptedReply = (wsOpts && typeof wsOpts.onEncryptedReply === 'function')
+      ? wsOpts.onEncryptedReply
+      : null;
     const done = val => {
       if (settled) return;
       settled = true;
@@ -1828,7 +1985,7 @@ function waitViaWebSocketV2(relayUrl, deviceId, sid, pcToken, timeoutMs, registe
 
     try {
       const u = new URL(
-        `${relayUrl}/v2/ws?deviceId=${encodeURIComponent(deviceId)}&sid=${encodeURIComponent(sid)}`
+        `${relayUrl}/v2/ws?deviceId=${encodeURIComponent(deviceId)}&sid=${encodeURIComponent(sid)}&caps=ack`
       );
       const mod = u.protocol === 'https:' || u.protocol === 'wss:' ? https : http;
       const key = crypto.randomBytes(16).toString('base64');
@@ -1843,6 +2000,7 @@ function waitViaWebSocketV2(relayUrl, deviceId, sid, pcToken, timeoutMs, registe
           'Upgrade': 'websocket',
           'Sec-WebSocket-Version': '13',
           'Sec-WebSocket-Key': key,
+          'X-PrySky-Cap': 'ack',
           'Authorization': `Bearer ${pcToken}`
         }
       });
@@ -1857,8 +2015,58 @@ function waitViaWebSocketV2(relayUrl, deviceId, sid, pcToken, timeoutMs, registe
           }
         }, 30000);
 
+        let frameChain = Promise.resolve();
+        const sendWsAck = (ids) => {
+          if (!Array.isArray(ids) || ids.length === 0) return;
+          if (!socket.destroyed) {
+            try {
+              socket.write(buildMaskedTextFrame(JSON.stringify({ type: 'ack', ids })));
+            } catch (_) {}
+          }
+        };
+
+        const enqueueParsedFrame = (parsed) => {
+          frameChain = frameChain.then(async () => {
+            if (settled || !parsed || typeof parsed !== 'object') return;
+            if (parsed.type === 'agent_task_queued') {
+              writeAgentTaskPokeFile(parsed.queueId);
+              return;
+            }
+            if (parsed.type === 'encrypted_reply') {
+              const rQid = Number(parsed.queueId) || 0;
+              if (rQid > 0 && (seenWsReplyQueueIdsMem.has(rQid) || hasSeenWsReplyQueueId(cfgDir, rQid))) {
+                sendWsAck([rQid]);
+                await sendHookAckHttp(relayUrl, pcToken, '', cfgDir, [rQid], 1200).catch(() => {});
+                return;
+              }
+              if (onEncryptedReply) {
+                const replyOutcome = await onEncryptedReply(parsed, sendWsAck);
+                if (replyOutcome && replyOutcome.resolved) {
+                  done(replyOutcome.payload);
+                } else if (replyOutcome && replyOutcome.transientAbort) {
+                  done(null);
+                }
+                return;
+              }
+              // Fallback when no async validator was supplied: pass envelope to caller before any ack
+              done({
+                status: 'done',
+                decision: 'continue',
+                phoneId: parsed.phoneId,
+                envelope: parsed.envelope,
+                queueId: rQid,
+                leased: Boolean(parsed.leased)
+              });
+              return;
+            }
+            if (parsed.status === 'done') {
+              done(parsed);
+            }
+          }).catch(() => {});
+        };
+
         const parseFrames = () => {
-          while (buf.length >= 2) {
+          while (!settled && buf.length >= 2) {
             const opcode = buf[0] & 0x0f;
             let len = buf[1] & 0x7f;
             let offset = 2;
@@ -1880,16 +2088,13 @@ function waitViaWebSocketV2(relayUrl, deviceId, sid, pcToken, timeoutMs, registe
               if (rawText === 'pong') continue;
               try {
                 const parsed = JSON.parse(rawText);
-                if (parsed && parsed.type === 'agent_task_queued') {
-                  writeAgentTaskPokeFile(parsed.queueId);
-                  continue;
-                }
-                if (parsed && parsed.status === 'done') return done(parsed);
+                enqueueParsedFrame(parsed);
               } catch (_) {}
             } else if (opcode === 0x9) {
               try { socket.write(Buffer.from([0x8a, 0x80, 0, 0, 0, 0])); } catch (_) {}
             } else if (opcode === 0x8) {
-              return done(null);
+              frameChain = frameChain.then(() => done(null)).catch(() => done(null));
+              return;
             }
           }
         };
@@ -1899,8 +2104,12 @@ function waitViaWebSocketV2(relayUrl, deviceId, sid, pcToken, timeoutMs, registe
           buf = Buffer.concat([buf, chunk]);
           parseFrames();
         });
-        socket.on('close', () => done(null));
-        socket.on('error', () => done(null));
+        socket.on('close', () => {
+          frameChain = frameChain.then(() => done(null)).catch(() => done(null));
+        });
+        socket.on('error', () => {
+          frameChain = frameChain.then(() => done(null)).catch(() => done(null));
+        });
       });
 
       req.on('response', () => done(null));
@@ -1979,8 +2188,14 @@ async function postJsonBounded(url, headers, bodyObj, timeoutMs = 2500) {
   return res.ok ? res.data : null;
 }
 
-async function verifyAndDecryptReply(cfg, resolvedPacket) {
+async function verifyAndDecryptReply(cfg, resolvedPacket, opts = {}) {
+  const throwOnError = Boolean(opts && opts.throwOnError === true);
   if (!resolvedPacket || resolvedPacket.decision !== 'continue' || !resolvedPacket.envelope) {
+    if (throwOnError) {
+      const badErr = new Error('Missing reply envelope');
+      badErr.code = 'INVALID_REPLY_PACKET';
+      throw badErr;
+    }
     return null;
   }
   try {
@@ -1988,26 +2203,130 @@ async function verifyAndDecryptReply(cfg, resolvedPacket) {
     if (!latestCfg || latestCfg.enabled === false || latestCfg.e2eeKey !== cfg.e2eeKey) {
       return null;
     }
-    const guard = loadReplayGuard();
-    const decrypted = await e2ee.decryptJson(cfg.e2eeKey, resolvedPacket.envelope, {
-      deviceId: cfg.deviceId,
-      expectedDirection: 'phone2pc',
-      expectedSenderId: resolvedPacket.phoneId || undefined,
-      replayGuard: guard
-    });
-    if (!decrypted || typeof decrypted !== 'object') return null;
-    if (decrypted.action !== 'desktop' && decrypted.action !== 'continue') return null;
-    saveReplayGuard(guard);
+    const cfgDir = (opts && opts.cfgDir) || getConfigDir();
+    const deferCommit = Boolean(opts && opts.commit === false);
+    const useRunnerReplay = Boolean(
+      opts && opts.useRunnerReplay === true && coord && typeof coord.decryptWithLockedRunnerReplay === 'function'
+    );
+
+    let decrypted = null;
+    let commitReplay = () => {};
+
+    if (useRunnerReplay) {
+      const decOut = await coord.decryptWithLockedRunnerReplay(
+        cfgDir,
+        e2ee,
+        cfg.e2eeKey,
+        resolvedPacket.envelope,
+        {
+          deviceId: cfg.deviceId,
+          expectedDirection: 'phone2pc',
+          expectedSenderId: resolvedPacket.phoneId || undefined,
+          commit: false,
+          lockTimeoutMs: opts.lockTimeoutMs
+        }
+      );
+      decrypted = decOut && decOut.plain !== undefined ? decOut.plain : decOut;
+      const commitRunner = decOut && typeof decOut.commitReplay === 'function' ? decOut.commitReplay : null;
+      commitReplay = () => {
+        if (commitRunner) commitRunner();
+        try {
+          const replayLock = path.join(cfgDir, 'replay-in.lock');
+          const syncGuard = () => {
+            const g = loadReplayGuard();
+            g.checkAndRecord(
+              cfg.deviceId,
+              String(resolvedPacket.envelope.dir || 'phone2pc'),
+              typeof resolvedPacket.envelope.sid === 'string' ? resolvedPacket.envelope.sid : '',
+              Number(resolvedPacket.envelope.seq)
+            );
+            saveReplayGuard(g);
+          };
+          if (coord && typeof coord.withExclusiveLock === 'function') {
+            coord.withExclusiveLock(replayLock, { staleMs: 5000, timeoutMs: 300 }, syncGuard);
+          } else {
+            syncGuard();
+          }
+        } catch (_) {}
+      };
+    } else {
+      const replayLock = path.join(cfgDir, 'replay-in.lock');
+      let guard = null;
+      const readGuard = () => {
+        guard = loadReplayGuard();
+      };
+      if (coord && typeof coord.withExclusiveLock === 'function') {
+        coord.withExclusiveLock(
+          replayLock,
+          { staleMs: 5000, timeoutMs: opts.lockTimeoutMs !== undefined ? opts.lockTimeoutMs : 1200 },
+          readGuard
+        );
+      } else {
+        readGuard();
+      }
+      decrypted = await e2ee.decryptJson(cfg.e2eeKey, resolvedPacket.envelope, {
+        deviceId: cfg.deviceId,
+        expectedDirection: 'phone2pc',
+        expectedSenderId: resolvedPacket.phoneId || undefined,
+        replayGuard: guard
+      });
+      commitReplay = () => {
+        const writeGuard = () => saveReplayGuard(guard);
+        if (coord && typeof coord.withExclusiveLock === 'function') {
+          coord.withExclusiveLock(
+            replayLock,
+            { staleMs: 5000, timeoutMs: opts.lockTimeoutMs !== undefined ? opts.lockTimeoutMs : 1200 },
+            writeGuard
+          );
+        } else {
+          writeGuard();
+        }
+      };
+    }
+
+    if (!decrypted || typeof decrypted !== 'object') {
+      if (throwOnError) {
+        const err = new Error('Decrypted reply is not an object');
+        err.code = 'INVALID_REPLY_PAYLOAD';
+        err.commitReplay = commitReplay;
+        throw err;
+      }
+      return null;
+    }
+    if (decrypted.action !== 'desktop' && decrypted.action !== 'continue') {
+      if (throwOnError) {
+        const err = new Error('Unsupported reply action');
+        err.code = 'INVALID_REPLY_ACTION';
+        err.commitReplay = commitReplay;
+        throw err;
+      }
+      return null;
+    }
     if (decrypted.action === 'desktop') {
-      return { decision: 'stop', replyText: null };
+      if (!deferCommit) commitReplay();
+      return { decision: 'stop', replyText: null, commitReplay };
     }
     const replyDecision = (decrypted.decision === 'approve' || decrypted.decision === 'reject')
       ? decrypted.decision
       : '';
     const text = typeof decrypted.text === 'string' ? decrypted.text.trim() : '';
-    if ((!text && !replyDecision) || text.length > 16384) return null;
-    return { decision: 'continue', replyText: text, replyDecision };
-  } catch (_) {
+    if ((!text && !replyDecision) || text.length > 16384) {
+      if (throwOnError) {
+        const err = new Error('Empty or oversized reply text');
+        err.code = 'INVALID_REPLY_TEXT';
+        err.commitReplay = commitReplay;
+        throw err;
+      }
+      return null;
+    }
+    if (!deferCommit) {
+      commitReplay();
+    }
+    return { decision: 'continue', replyText: text, replyDecision, commitReplay };
+  } catch (err) {
+    if (throwOnError || isHookTransientLockError(err)) {
+      if (throwOnError) throw err;
+    }
     // Reject any tampered, unauthenticated, or replayed packet silently
     return null;
   }
@@ -2028,8 +2347,10 @@ function resolveIdeDisplayName(platform, input) {
   }
   return 'Antigravity';
 }
-async function decryptQueuedStreetItems(cfg, rawItems, now = Date.now()) {
+async function decryptQueuedStreetItems(cfg, rawItems, now = Date.now(), opts = {}) {
   const out = [];
+  const cfgDir = (opts && opts.cfgDir) || '';
+  const useTwoPhaseReplay = Boolean(opts && opts.twoPhaseReplay && cfgDir && coord && typeof coord.decryptWithLockedRunnerReplay === 'function');
   for (const it of rawItems) {
     const qid = Number(it && it.queueId) || 0;
     if (qid <= 0) continue;
@@ -2048,11 +2369,24 @@ async function decryptQueuedStreetItems(cfg, rawItems, now = Date.now()) {
       continue;
     }
     try {
-      const p = await e2ee.decryptJson(cfg.e2eeKey, it.envelope, {
-        deviceId: cfg.deviceId,
-        expectedDirection: 'phone2pc',
-        expectedSenderId: senderId || undefined
-      });
+      let p = null;
+      let commitReplay = null;
+      if (useTwoPhaseReplay) {
+        const decOut = await coord.decryptWithLockedRunnerReplay(cfgDir, e2ee, cfg.e2eeKey, it.envelope, {
+          deviceId: cfg.deviceId,
+          expectedDirection: 'phone2pc',
+          expectedSenderId: senderId || undefined,
+          commit: false
+        });
+        p = decOut && decOut.plain !== undefined ? decOut.plain : decOut;
+        commitReplay = decOut && typeof decOut.commitReplay === 'function' ? decOut.commitReplay : null;
+      } else {
+        p = await e2ee.decryptJson(cfg.e2eeKey, it.envelope, {
+          deviceId: cfg.deviceId,
+          expectedDirection: 'phone2pc',
+          expectedSenderId: senderId || undefined
+        });
+      }
       const text = (p && p.action === 'continue' && typeof p.text === 'string') ? p.text.trim() : '';
       if (!text || text.length > 16384) {
         out.push({
@@ -2062,7 +2396,8 @@ async function decryptQueuedStreetItems(cfg, rawItems, now = Date.now()) {
           text: '',
           decryptError: true,
           senderId,
-          rawEnvelope: it.envelope
+          rawEnvelope: it.envelope,
+          commitReplay
         });
       } else {
         out.push({
@@ -2070,19 +2405,42 @@ async function decryptQueuedStreetItems(cfg, rawItems, now = Date.now()) {
           sentAt,
           claimedAt: now,
           text,
-          decryptError: false
+          decryptError: false,
+          commitReplay
         });
       }
-    } catch (_) {
-      out.push({
-        queueId: qid,
-        sentAt,
-        claimedAt: now,
-        text: '',
-        decryptError: true,
-        senderId,
-        rawEnvelope: it.envelope
-      });
+    } catch (decErr) {
+      if (isHookTransientLockError(decErr)) {
+        out.push({
+          queueId: qid,
+          transientLockError: true
+        });
+        continue;
+      }
+      const isReplay = Boolean(
+        decErr && (decErr.code === 'REPLAY_DETECTED' || /Replay blocked/i.test(String(decErr.message || '')))
+      );
+      if (isReplay) {
+        out.push({
+          queueId: qid,
+          sentAt,
+          claimedAt: now,
+          text: '',
+          decryptError: false,
+          bgStatus: 'replay_skipped',
+          replaySkipped: true
+        });
+      } else {
+        out.push({
+          queueId: qid,
+          sentAt,
+          claimedAt: now,
+          text: '',
+          decryptError: true,
+          senderId,
+          rawEnvelope: it.envelope
+        });
+      }
     }
   }
   return out;
@@ -2242,7 +2600,7 @@ async function runPcStartMode() {
         ? (Number(stData.pendingPromptsCount || 0) > 0 || Boolean(stData.pendingPrompt))
         : Boolean(stRes && stRes.status === 404);
 
-      // Step 1 (strictly BEFORE /v2/pc/mode): atomically dequeue up to 5 queued street messages
+      // Step 1 (strictly BEFORE /v2/pc/mode): lease up to 5 queued street messages, journal, commit replay, and ack!
       if (!networkFailed && hasQueuedOnServer && (TOTAL_BUDGET_MS - (Date.now() - startedAt)) > 150) {
         const topCreatedAt = Number(stData && stData.pendingPrompt && stData.pendingPrompt.createdAt) || 0;
         const waited30m = topCreatedAt > 0 && (Date.now() - topCreatedAt) >= 30 * 60 * 1000;
@@ -2252,6 +2610,7 @@ async function runPcStartMode() {
           startPlatform,
           `claimed_env=${claimedEnv}${waited30m ? '; waited30m=1' : ''}`
         );
+        const piggyAckIds = readHookPendingAcks(cfgDir);
         const deqRes = await postJsonBounded(
           `${relayUrl}/v2/pc/dequeue-prompt`,
           {
@@ -2259,21 +2618,78 @@ async function runPcStartMode() {
             'Authorization': `Bearer ${cfg.pcToken}`,
             'User-Agent': claimUa
           },
-          { maxItems: 5, claimedEnv },
-          remainingBudget(250)
+          {
+            maxItems: 5,
+            claimedEnv,
+            lease: true,
+            ackIds: piggyAckIds.length > 0 ? piggyAckIds : undefined
+          },
+          Math.min(PC_START_REQUEST_TIMEOUT_MS, remainingBudget(200))
         );
         if (deqRes && deqRes.ok) {
+          if (piggyAckIds.length > 0) {
+            clearHookPendingAcks(cfgDir, piggyAckIds);
+          }
           const rawList = Array.isArray(deqRes.items)
             ? deqRes.items
             : (deqRes.dequeued !== false && deqRes.queueId ? [deqRes] : []);
           if (rawList.length > 0) {
             const nowClaim = Date.now();
-            const decryptedList = await decryptQueuedStreetItems(cfg, rawList, nowClaim);
-            primaryItems = phoneInbox.appendClaimedItems(cfgDir, decryptedList, {
-              claimedEnv,
-              claimedEnvLabel: ideDisplayName,
-              now: nowClaim
-            });
+            const alreadyClaimedIds = [];
+            const unseenRawList = [];
+            for (const rawIt of rawList) {
+              const qid = Number(rawIt && rawIt.queueId) || 0;
+              if (qid > 0 && typeof phoneInbox.hasClaimedQueueId === 'function' && phoneInbox.hasClaimedQueueId(cfgDir, qid, nowClaim)) {
+                alreadyClaimedIds.push(qid);
+              } else if (qid > 0) {
+                unseenRawList.push(rawIt);
+              }
+            }
+
+            let newlyJournaledIds = [];
+            if (unseenRawList.length > 0) {
+              const rawDecryptedList = await decryptQueuedStreetItems(cfg, unseenRawList, nowClaim, {
+                cfgDir,
+                twoPhaseReplay: true
+              });
+              const decryptedList = rawDecryptedList.filter(it => !it.transientLockError);
+              if (decryptedList.length > 0) {
+                let journalSucceeded = false;
+                try {
+                  primaryItems = phoneInbox.appendClaimedItems(cfgDir, decryptedList, {
+                    claimedEnv,
+                    claimedEnvLabel: ideDisplayName,
+                    now: nowClaim
+                  });
+                  journalSucceeded = true;
+                } catch (lockErr) {
+                  if (!isHookTransientLockError(lockErr)) {
+                    throw lockErr;
+                  }
+                  primaryItems = [];
+                }
+
+                if (journalSucceeded) {
+                  for (const decIt of decryptedList) {
+                    if (typeof decIt.commitReplay === 'function') {
+                      try { decIt.commitReplay(); } catch (_) {}
+                    }
+                    if (decIt.queueId > 0) {
+                      newlyJournaledIds.push(decIt.queueId);
+                    }
+                  }
+                }
+              }
+            }
+
+            const idsToAck = [...alreadyClaimedIds, ...newlyJournaledIds];
+            if (idsToAck.length > 0) {
+              recordHookPendingAcks(cfgDir, idsToAck);
+              const ackBudget = TOTAL_BUDGET_MS - (Date.now() - startedAt);
+              if (ackBudget > 100) {
+                await sendHookAckHttp(relayUrl, cfg.pcToken, claimUa, cfgDir, idsToAck, Math.min(800, ackBudget));
+              }
+            }
           }
         }
       }
@@ -2294,10 +2710,10 @@ async function runPcStartMode() {
             'User-Agent': baseUa
           },
           { desktopActive: true, autoReturn: true },
-          remainingBudget(200)
+          Math.min(PC_START_REQUEST_TIMEOUT_MS, remainingBudget(150))
         );
       }
-    } else if (!cfg.pcToken && cfg.deviceToken && relayUrl && autoReturnOn) {
+    } else if (!cfg.pcToken && cfg.deviceToken && relayUrl && autoReturnOn && (TOTAL_BUDGET_MS - (Date.now() - startedAt)) > 120) {
       await postJsonBounded(
         `${relayUrl}/api/device/desktop-active`,
         {
@@ -2305,7 +2721,7 @@ async function runPcStartMode() {
           'Authorization': `Bearer ${cfg.deviceToken}`
         },
         { turnOffAway: true },
-        Math.min(PC_START_REQUEST_TIMEOUT_MS, remainingBudget(250))
+        Math.min(PC_START_REQUEST_TIMEOUT_MS, remainingBudget(150))
       );
     }
 
@@ -2313,7 +2729,12 @@ async function runPcStartMode() {
     if (cfg && cfg.awayWatcherEnabled === true && (cfg.pairedKnown === true || (stData && stData.paired === true))) {
       maybeSelfSpawnAwayWatcher(cfgDir, Object.assign({}, cfg, { pairedKnown: true }));
     }
-    const copyItems = phoneInbox.consumeUnseenCopiesForEnv(cfgDir, claimedEnv, nowDelivery);
+    let copyItems = [];
+    try {
+      copyItems = phoneInbox.consumeUnseenCopiesForEnv(cfgDir, claimedEnv, nowDelivery);
+    } catch (_) {
+      copyItems = [];
+    }
     const versionNotice = (!networkFailed && cfg.pcToken && relayUrl && (TOTAL_BUDGET_MS - (Date.now() - startedAt)) > 150)
       ? await phoneInbox.checkHookVersionOncePer24h({
           cfgDir,
@@ -2657,6 +3078,7 @@ async function main() {
       { deviceId: cfg.deviceId, direction: 'push', seq: pushSeq, senderId: 'hook' }
     );
 
+    const stopPiggyAckIds = readHookPendingAcks(getConfigDir());
     const stopReqBody = {
       conversationHash: convHash,
       pcIdle,
@@ -2664,8 +3086,12 @@ async function main() {
       stepDurationSec,
       eventType,
       cardEnvelope,
-      pushEnvelope
+      pushEnvelope,
+      lease: true
     };
+    if (stopPiggyAckIds.length > 0) {
+      stopReqBody.ackIds = stopPiggyAckIds;
+    }
     if (isLimitStop) {
       stopReqBody.noWait = true;
       stopReqBody.cardStatus = 'limit_stopped';
@@ -2688,8 +3114,145 @@ async function main() {
       emitBypassAndExit();
       return;
     }
+    if (stopPiggyAckIds.length > 0) {
+      clearHookPendingAcks(getConfigDir(), stopPiggyAckIds);
+    }
     const stopInit = await res.json();
+    const autoResolvedQueueId = Number(stopInit && stopInit.autoResolvedQueueId) || 0;
+    const autoResolvedLeased = Boolean(stopInit && stopInit.leased && autoResolvedQueueId > 0);
     let finalDecision = { decision: 'stop', replyText: null };
+
+    const processQueuedOrLiveReplyPacket = async (packet, queueId, isLeased, sendWsAckFn = null) => {
+      const cfgDirNow = getConfigDir();
+      const claimEnvNow = phoneInbox.resolveClaimedEnvKey(platform, input);
+      const qid = Number(queueId) || 0;
+      const shouldAck = qid > 0 && Boolean(isLeased);
+
+      const ackDurable = async () => {
+        if (qid <= 0) return;
+        recordHookPendingAcks(cfgDirNow, [qid]);
+        if (typeof sendWsAckFn === 'function') {
+          sendWsAckFn([qid]);
+        }
+        await sendHookAckHttp(relayUrl, cfg.pcToken, hookUserAgent, cfgDirNow, [qid], 1500);
+        markSeenWsReplyQueueId(cfgDirNow, qid);
+      };
+
+      if (qid > 0 && typeof phoneInbox.hasClaimedQueueId === 'function' && phoneInbox.hasClaimedQueueId(cfgDirNow, qid)) {
+        if (shouldAck || typeof sendWsAckFn === 'function') {
+          await ackDurable();
+        } else {
+          markSeenWsReplyQueueId(cfgDirNow, qid);
+        }
+        return { status: 'duplicate', verified: null };
+      }
+
+      let verified = null;
+      try {
+        verified = await verifyAndDecryptReply(cfg, packet, {
+          cfgDir: cfgDirNow,
+          commit: false,
+          useRunnerReplay: qid > 0,
+          throwOnError: true
+        });
+      } catch (decErr) {
+        if (isHookTransientLockError(decErr)) {
+          // Strict Phase A #2 contract: NEVER journal decryptError and NEVER send ack on LOCK_TIMEOUT/EBUSY!
+          return { status: 'transient_lock', verified: null };
+        }
+        const isReplay = Boolean(
+          decErr && (decErr.code === 'REPLAY_DETECTED' || /Replay blocked|Replay/i.test(String(decErr.message || '')))
+        );
+        if (qid > 0) {
+          try {
+            phoneInbox.appendClaimedItems(
+              cfgDirNow,
+              [{
+                queueId: qid,
+                sentAt: Date.now(),
+                claimedAt: Date.now(),
+                text: '',
+                decryptError: !isReplay,
+                senderId: String((packet && packet.phoneId) || ''),
+                rawEnvelope: !isReplay ? (packet && packet.envelope) : undefined,
+                alreadyExecutedInBackground: isReplay,
+                bgStatus: isReplay ? 'replay_skipped' : undefined
+              }],
+              {
+                claimedEnv: claimEnvNow,
+                claimedEnvLabel: ideName,
+                now: Date.now()
+              }
+            );
+          } catch (lockErr) {
+            if (isHookTransientLockError(lockErr)) {
+              return { status: 'transient_lock', verified: null };
+            }
+            throw lockErr;
+          }
+          if (decErr && typeof decErr.commitReplay === 'function') {
+            try { decErr.commitReplay(); } catch (_) {}
+          }
+          if (shouldAck || typeof sendWsAckFn === 'function') {
+            await ackDurable();
+          } else {
+            markSeenWsReplyQueueId(cfgDirNow, qid);
+          }
+        }
+        return { status: isReplay ? 'replay_skipped' : 'invalid', verified: null };
+      }
+
+      if (!verified) {
+        return { status: 'ignored', verified: null };
+      }
+
+      if (qid > 0) {
+        try {
+          phoneInbox.appendClaimedItems(
+            cfgDirNow,
+            [{
+              queueId: qid,
+              sentAt: Date.now(),
+              claimedAt: Date.now(),
+              text: verified.replyText || '',
+              decryptError: false
+            }],
+            {
+              claimedEnv: claimEnvNow,
+              claimedEnvLabel: ideName,
+              now: Date.now()
+            }
+          );
+        } catch (lockErr) {
+          if (isHookTransientLockError(lockErr)) {
+            return { status: 'transient_lock', verified: null };
+          }
+          throw lockErr;
+        }
+      }
+
+      if (typeof verified.commitReplay === 'function') {
+        try { verified.commitReplay(); } catch (_) {}
+      }
+      if (qid > 0) {
+        if (shouldAck || typeof sendWsAckFn === 'function') {
+          await ackDurable();
+        } else {
+          markSeenWsReplyQueueId(cfgDirNow, qid);
+        }
+      }
+      return { status: 'accepted', verified };
+    };
+
+    const finalizeAutoResolvedReply = async (resolvedPacket) => {
+      const out = await processQueuedOrLiveReplyPacket(
+        resolvedPacket,
+        autoResolvedQueueId,
+        autoResolvedLeased,
+        null
+      );
+      return out.status === 'accepted' ? out.verified : null;
+    };
 
     if (!isLimitStop && stopInit && stopInit.decision === 'wait' && stopInit.sid) {
       const sid = stopInit.sid;
@@ -2766,7 +3329,34 @@ async function main() {
             sid,
             cfg.pcToken,
             deadline - Date.now(),
-            fn => { cancelWs = fn; }
+            fn => { cancelWs = fn; },
+            {
+              onEncryptedReply: async (parsedReply, sendWsAckFn) => {
+                const rQid = Number(parsedReply && parsedReply.queueId) || 0;
+                const rLeased = rQid > 0 ? (parsedReply.leased !== false) : false;
+                const packet = {
+                  decision: 'continue',
+                  phoneId: parsedReply.phoneId,
+                  envelope: parsedReply.envelope
+                };
+                const out = await processQueuedOrLiveReplyPacket(packet, rQid, rLeased, sendWsAckFn);
+                if (out.status === 'accepted' && out.verified) {
+                  return {
+                    resolved: true,
+                    payload: {
+                      status: 'done',
+                      decision: out.verified.decision,
+                      preVerified: out.verified,
+                      queueId: rQid
+                    }
+                  };
+                }
+                if (out.status === 'transient_lock') {
+                  return { resolved: false, transientAbort: true };
+                }
+                return { resolved: false };
+              }
+            }
           );
 
           if (cancelReason || (wsOut && wsOut.cancelledByDesktop)) {
@@ -2801,8 +3391,10 @@ async function main() {
 
           if (wsOut && wsOut.status === 'done') {
             gotMobileResolution = true;
-            if (wsOut.decision === 'continue') {
-              const verified = await verifyAndDecryptReply(cfg, wsOut);
+            if (wsOut.preVerified) {
+              finalDecision = wsOut.preVerified;
+            } else if (wsOut.decision === 'continue') {
+              const verified = await finalizeAutoResolvedReply(wsOut);
               if (verified) finalDecision = verified;
             }
             break;
@@ -2819,7 +3411,7 @@ async function main() {
             if (pollData && pollData.status === 'done') {
               gotMobileResolution = true;
               if (pollData.decision === 'continue') {
-                const verified = await verifyAndDecryptReply(cfg, pollData);
+                const verified = await finalizeAutoResolvedReply(pollData);
                 if (verified) finalDecision = verified;
               }
               break;
@@ -2907,6 +3499,8 @@ if (require.main === module) {
 }
 
 module.exports = {
+  HOOK_VERSION,
+  HOOK_BUILD,
   startDesktopReturnMonitor,
   startHoldNotice,
   buildWinHoldStripEncoded,

@@ -74,7 +74,11 @@ async function cmdPair(args) {
   }
   for (const w of session.warnings) console.log(`Note: ${w}`);
 
-  console.log('\n1. Open your phone\'s standard Camera app (never type URLs manually) and scan:\n');
+  if (printUrl) {
+    console.log('\n1. Scan the QR code below, OR copy the pairing link and open it in your phone browser:\n');
+  } else {
+    console.log('\n1. Open your phone\'s standard Camera app (never type URLs manually) and scan:\n');
+  }
   console.log(core.renderUnicodeQr(session.qrUrl));
   if (printUrl) {
     console.log(`\nPairing link: ${session.qrUrl}`);

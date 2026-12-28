@@ -4,6 +4,9 @@
  * Runs identically in Browser / Service Worker, Cloudflare Workers, and Node.js >= 18.
  * Zero external dependencies.
  */
+const HOOK_VERSION = '2.0.41';
+const HOOK_BUILD = 2041;
+
 const E2EE_FACTORY = function () {
   function getCrypto() {
     if (typeof globalThis !== 'undefined' && globalThis.crypto && globalThis.crypto.subtle) {

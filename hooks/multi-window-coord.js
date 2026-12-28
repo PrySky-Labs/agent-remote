@@ -14,8 +14,12 @@
  */
 
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
+
+const HOOK_VERSION = '2.0.41';
+const HOOK_BUILD = 2041;
 let recentWorkspaces = null;
 for (const cand of ['./recent-workspaces', '../hooks/recent-workspaces', '../../hooks/recent-workspaces']) {
   try {
@@ -24,13 +28,14 @@ for (const cand of ['./recent-workspaces', '../hooks/recent-workspaces', '../../
   } catch (_) {}
 }
 
-const DEFAULT_LOCK_STALE_MS = 5000;
+const DEFAULT_LOCK_STALE_MS = 10000;
 const DEFAULT_LOCK_WAIT_MS = 1200;
 const WORKSPACE_TTL_MS = 45000;
 const LEADER_TTL_MS = 65000;
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const MAX_STORED_SESSIONS = 200;
 const RUNNER_REPLAY_WINDOW = 256;
+const MAX_PENDING_ACKS = 100;
 
 function isPidAlive(pid) {
   const n = Number(pid);
@@ -59,83 +64,399 @@ function sleepSpinMs(ms) {
   }
 }
 
-function tryBreakStaleLock(lockPath, staleMs = DEFAULT_LOCK_STALE_MS) {
-  try {
-    const st = fs.statSync(lockPath);
-    const now = Date.now();
-    let lockPid = 0;
-    let lockTs = Number(st.mtimeMs || 0);
+function computeCurrentBootEpochMs(nowMs = Date.now(), uptimeSec = os.uptime()) {
+  const upMs = Math.max(0, Math.floor((Number(uptimeSec) || 0) * 1000));
+  if (upMs <= 0) return 0;
+  return Math.max(0, Number(nowMs) - upMs);
+}
+
+/**
+ * Returns true when an error represents transient file-lock contention (`LOCK_TIMEOUT`, `EBUSY`, `EPERM`, `EAGAIN`).
+ * Callers MUST NOT treat transient lock contention as a cryptographic decrypt failure and MUST NOT send cloud `ack`.
+ */
+function isTransientLockError(err) {
+  if (!err) return false;
+  const code = typeof err.code === 'string' ? err.code : '';
+  if (code === 'LOCK_TIMEOUT' || code === 'EBUSY' || code === 'EPERM' || code === 'EACCES' || code === 'EAGAIN') {
+    return true;
+  }
+  const msg = String(err.message || err || '');
+  return /Lock timeout/i.test(msg);
+}
+
+/**
+ * Race-free stale lock inspection & eviction serialized by `<lockFile>.evict` (`wx`)
+ * and executed via atomic `fs.renameSync(lockFile, trashPath)`
+ * (NEVER calls `fs.unlinkSync(lockFile)` directly — closes 2A-3 & Phase B-1 #3 split-brain TOCTOU).
+ */
+function tryEvictStaleLockAtomic(lockFile, opts = {}) {
+  const nowFn = typeof opts.nowFn === 'function' ? opts.nowFn : Date.now;
+  const checkBootEpoch = opts.checkBootEpoch === true;
+  const staleMs = checkBootEpoch
+    ? 0
+    : (opts.staleMs !== undefined ? Math.max(0, Number(opts.staleMs) || 0) : DEFAULT_LOCK_STALE_MS);
+  const pidCheck = typeof opts.isPidAliveFn === 'function' ? opts.isPidAliveFn : isPidAlive;
+  const uptimeSec = opts.uptimeSec !== undefined ? Number(opts.uptimeSec) : os.uptime();
+  const minEmptyAgeMs = checkBootEpoch ? 3000 : Math.max(3000, staleMs);
+
+  function evaluateSnapshot(evalNow) {
+    let st = null;
     try {
-      const raw = fs.readFileSync(lockPath, 'utf8').trim();
+      st = fs.statSync(lockFile);
+    } catch (err) {
+      if (err && err.code === 'ENOENT') {
+        return { exists: false, isStale: false, token: '', mtimeMs: 0, parseOk: false };
+      }
+      return { exists: true, isStale: false, token: '', mtimeMs: 0, parseOk: false, statError: true };
+    }
+
+    const mtimeMs = Number(st.mtimeMs || 0);
+    let parsed = null;
+    let parseOk = false;
+    try {
+      const raw = fs.readFileSync(lockFile, 'utf8').trim();
       if (raw) {
-        const parsed = JSON.parse(raw);
-        if (parsed && typeof parsed === 'object') {
-          lockPid = Number(parsed.pid) || 0;
-          if (Number(parsed.ts) > 0) lockTs = Number(parsed.ts);
+        const cand = JSON.parse(raw);
+        if (cand && typeof cand === 'object' && !Array.isArray(cand)) {
+          parsed = cand;
+          parseOk = true;
         }
+      }
+    } catch (_) {
+      parseOk = false;
+    }
+
+    const token = parseOk && typeof parsed.token === 'string' ? parsed.token : '';
+    const observedPid = parseOk ? (Number(parsed.pid) || 0) : 0;
+    const observedTs = parseOk ? (Number(parsed.ts || parsed.startedAt) || 0) : 0;
+    const observedStartedAt = parseOk ? (Number(parsed.startedAt || parsed.ts) || 0) : 0;
+    const currentBootEpochMs = checkBootEpoch ? computeCurrentBootEpochMs(evalNow, uptimeSec) : 0;
+
+    let isStale = false;
+    if (checkBootEpoch) {
+      if (!parseOk || observedPid <= 0) {
+        isStale = (evalNow - mtimeMs) > 3000;
+      } else {
+        const preBoot = currentBootEpochMs > 0 && (observedStartedAt <= 0 || observedStartedAt < (currentBootEpochMs - 2000));
+        const deadOwner = observedPid !== process.pid && !pidCheck(observedPid);
+        isStale = preBoot || deadOwner;
+      }
+    } else if (staleMs > 0) {
+      if (!parseOk) {
+        isStale = (evalNow - mtimeMs) > minEmptyAgeMs;
+      } else {
+        const refTs = observedTs > 0 ? observedTs : mtimeMs;
+        const expired = (evalNow - refTs) > staleMs;
+        const ageForDeadCheck = Math.max(evalNow - mtimeMs, observedTs > 0 ? (evalNow - observedTs) : 0);
+        const deadOwner = observedPid > 0 && observedPid !== process.pid && !pidCheck(observedPid) && ageForDeadCheck > 500;
+        isStale = expired || deadOwner;
+      }
+    }
+
+    return {
+      exists: true,
+      isStale,
+      token,
+      mtimeMs,
+      parseOk,
+      observedPid,
+      observedTs,
+      observedStartedAt
+    };
+  }
+
+  const outerNow = Number(nowFn());
+  const outer = evaluateSnapshot(outerNow);
+  if (!outer.exists) return true;
+  if (!outer.isStale) return false;
+
+  // Serialize stale-lock eviction via short-lived `<lockFile>.evict` guard lock (`wx`)
+  const evictGuard = `${lockFile}.evict`;
+  let guardAcquired = false;
+  for (let gAttempt = 0; gAttempt < 2; gAttempt++) {
+    try {
+      const gFd = fs.openSync(evictGuard, 'wx', 0o600);
+      try {
+        fs.writeSync(gFd, `${process.pid}:${Number(nowFn())}`, 0, 'utf8');
+      } finally {
+        fs.closeSync(gFd);
+      }
+      guardAcquired = true;
+      break;
+    } catch (gErr) {
+      if (!gErr || gErr.code !== 'EEXIST') return false;
+      if (gAttempt === 0) {
+        try {
+          const gst = fs.statSync(evictGuard);
+          if ((Number(nowFn()) - Number(gst.mtimeMs || 0)) > 5000) {
+            const gTrash = `${evictGuard}.stale.${process.pid}.${Math.random().toString(36).slice(2, 7)}.tmp`;
+            fs.renameSync(evictGuard, gTrash);
+            try { fs.unlinkSync(gTrash); } catch (_) {}
+            continue;
+          }
+        } catch (stErr) {
+          if (stErr && stErr.code === 'ENOENT') continue;
+        }
+      }
+      return false;
+    }
+  }
+  if (!guardAcquired) return false;
+
+  try {
+    // Re-read & re-validate INSIDE `.evict` guard so a fresh lock acquired by another process is NEVER evicted
+    const innerNow = Number(nowFn());
+    const inner = evaluateSnapshot(innerNow);
+    if (!inner.exists) return true;
+    if (!inner.isStale) return false;
+    if (outer.token) {
+      if (!inner.token || inner.token !== outer.token) return false;
+    } else if (outer.parseOk) {
+      if (
+        !inner.parseOk ||
+        inner.token ||
+        inner.observedPid !== outer.observedPid ||
+        inner.observedTs !== outer.observedTs ||
+        inner.observedStartedAt !== outer.observedStartedAt
+      ) {
+        return false;
+      }
+    } else {
+      if (inner.parseOk || inner.token) return false;
+      if ((innerNow - inner.mtimeMs) <= minEmptyAgeMs) return false;
+    }
+
+    const expectedToken = inner.token;
+    const trashPath = `${lockFile}.stale.${process.pid}.${Math.random().toString(36).slice(2, 8)}.tmp`;
+    try {
+      fs.renameSync(lockFile, trashPath);
+    } catch (err) {
+      if (err && err.code === 'ENOENT') return true;
+      return false;
+    }
+
+    try {
+      const trashRaw = fs.readFileSync(trashPath, 'utf8');
+      let trashToken = '';
+      try {
+        const trashParsed = JSON.parse(trashRaw.trim());
+        if (trashParsed && typeof trashParsed.token === 'string') {
+          trashToken = trashParsed.token;
+        }
+      } catch (_) {}
+      if ((expectedToken && trashToken && trashToken !== expectedToken) || (!expectedToken && trashToken)) {
+        try {
+          const fdRestore = fs.openSync(lockFile, 'wx', 0o600);
+          try {
+            fs.writeSync(fdRestore, trashRaw, 0, 'utf8');
+          } finally {
+            fs.closeSync(fdRestore);
+          }
+        } catch (_) {}
+        try { fs.unlinkSync(trashPath); } catch (_) {}
+        return false;
       }
     } catch (_) {}
 
-    const expired = (now - lockTs) > staleMs;
-    const deadOwner = lockPid > 0 && !isPidAlive(lockPid);
-    if (expired || deadOwner) {
-      try { fs.unlinkSync(lockPath); } catch (_) {}
-      return true;
+    try { fs.unlinkSync(trashPath); } catch (_) {}
+    return true;
+  } finally {
+    try { fs.unlinkSync(evictGuard); } catch (_) {}
+  }
+}
+
+function safeReleaseExclusiveLock(lockFile, token) {
+  if (!lockFile || !token) return false;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    let parsed = null;
+    try {
+      const raw = fs.readFileSync(lockFile, 'utf8').trim();
+      parsed = raw ? JSON.parse(raw) : null;
+    } catch (err) {
+      if (err && err.code === 'ENOENT') return false;
+      if (err && (err.code === 'EBUSY' || err.code === 'EPERM') && attempt < 2) {
+        sleepSpinMs(15);
+        continue;
+      }
+      return false;
     }
-  } catch (err) {
-    if (err && err.code === 'ENOENT') return true;
+    if (!parsed || parsed.token !== token) {
+      return false;
+    }
+    const relTrash = `${lockFile}.rel.${process.pid}.${Math.random().toString(36).slice(2, 8)}.tmp`;
+    try {
+      fs.renameSync(lockFile, relTrash);
+    } catch (err) {
+      if (err && err.code === 'ENOENT') return false;
+      if (err && (err.code === 'EBUSY' || err.code === 'EPERM') && attempt < 2) {
+        sleepSpinMs(15);
+        continue;
+      }
+      return false;
+    }
+    try {
+      const checkRaw = fs.readFileSync(relTrash, 'utf8');
+      const checkObj = JSON.parse(checkRaw.trim());
+      if (checkObj && typeof checkObj.token === 'string' && checkObj.token !== token) {
+        try {
+          const fdRestore = fs.openSync(lockFile, 'wx', 0o600);
+          try {
+            fs.writeSync(fdRestore, checkRaw, 0, 'utf8');
+          } finally {
+            fs.closeSync(fdRestore);
+          }
+        } catch (_) {}
+        try { fs.unlinkSync(relTrash); } catch (_) {}
+        return false;
+      }
+    } catch (_) {}
+    try { fs.unlinkSync(relTrash); } catch (_) {}
+    return true;
   }
   return false;
 }
 
-function withFileLockSync(lockPath, fn, opts = {}) {
-  const staleMs = Math.max(500, Number(opts.staleMs) || DEFAULT_LOCK_STALE_MS);
-  const maxWaitMs = Math.max(20, Number(opts.maxWaitMs) || DEFAULT_LOCK_WAIT_MS);
-  const dir = path.dirname(lockPath);
-  fs.mkdirSync(dir, { recursive: true });
+/**
+ * Acquires an exclusive atomic file lock (`wx`) with race-free stale eviction (`rename` -> unlink)
+ * and token-verified `release()`. NEVER falls back to unlocked execution.
+ */
+function acquireExclusiveLock(lockFile, opts = {}) {
+  const safeOpts = (opts && typeof opts === 'object') ? opts : {};
+  const checkBootEpoch = safeOpts.checkBootEpoch === true;
+  const staleMs = checkBootEpoch
+    ? 0
+    : (safeOpts.staleMs !== undefined ? Math.max(0, Number(safeOpts.staleMs) || 0) : DEFAULT_LOCK_STALE_MS);
+  const rawTimeout = safeOpts.timeoutMs !== undefined
+    ? Number(safeOpts.timeoutMs)
+    : (safeOpts.maxWaitMs !== undefined ? Number(safeOpts.maxWaitMs) : DEFAULT_LOCK_WAIT_MS);
+  const timeoutMs = Math.max(0, Number.isFinite(rawTimeout) ? rawTimeout : DEFAULT_LOCK_WAIT_MS);
+  const nowFn = typeof safeOpts.nowFn === 'function' ? safeOpts.nowFn : Date.now;
 
-  const deadline = Date.now() + maxWaitMs;
-  let acquired = false;
-  const token = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  try {
+    fs.mkdirSync(path.dirname(lockFile), { recursive: true });
+  } catch (mkErr) {
+    return {
+      acquired: false,
+      token: '',
+      lockFile,
+      error: mkErr,
+      release: () => false
+    };
+  }
 
-  while (!acquired) {
+  const startWait = Number(nowFn());
+  const deadline = startWait + timeoutMs;
+  const randHex = crypto.randomBytes(6).toString('hex');
+  const token = `${process.pid}-${startWait}-${randHex}`;
+
+  while (true) {
+    const now = Number(nowFn());
+    const uptimeSec = safeOpts.uptimeSec !== undefined ? Number(safeOpts.uptimeSec) : os.uptime();
+    const bootEpochMs = computeCurrentBootEpochMs(now, uptimeSec);
     try {
-      const fd = fs.openSync(lockPath, 'wx', 0o600);
+      const fd = fs.openSync(lockFile, 'wx', 0o600);
       try {
-        const payload = JSON.stringify({ pid: process.pid, ts: Date.now(), token });
+        const payload = JSON.stringify({
+          pid: process.pid,
+          token,
+          ts: now,
+          startedAt: now,
+          bootEpochMs
+        });
         fs.writeSync(fd, payload, 0, 'utf8');
       } finally {
         fs.closeSync(fd);
       }
-      acquired = true;
-      break;
+      let released = false;
+      return {
+        acquired: true,
+        token,
+        lockFile,
+        pid: process.pid,
+        startedAt: now,
+        bootEpochMs,
+        release: () => {
+          if (released) return false;
+          released = true;
+          return safeReleaseExclusiveLock(lockFile, token);
+        }
+      };
     } catch (err) {
-      if (!err || err.code !== 'EEXIST') throw err;
-      if (tryBreakStaleLock(lockPath, staleMs)) {
+      if (err && (err.code === 'EPERM' || err.code === 'EBUSY' || err.code === 'EACCES') && Number(nowFn()) < deadline) {
+        sleepSpinMs(8);
         continue;
       }
-      if (Date.now() >= deadline) {
-        // Fail-safe check one last time for stale lock; otherwise throw lock timeout
-        if (tryBreakStaleLock(lockPath, staleMs)) continue;
-        throw new Error(`Lock busy: ${path.basename(lockPath)}`);
+      if (!err || err.code !== 'EEXIST') {
+        return {
+          acquired: false,
+          token: '',
+          lockFile,
+          error: err || new Error(`Failed to acquire lock: ${path.basename(lockFile)}`),
+          release: () => false
+        };
+      }
+      if (tryEvictStaleLockAtomic(lockFile, Object.assign({}, safeOpts, { staleMs, checkBootEpoch }))) {
+        continue;
+      }
+      if (Number(nowFn()) >= deadline) {
+        if (tryEvictStaleLockAtomic(lockFile, Object.assign({}, safeOpts, { staleMs, checkBootEpoch }))) {
+          continue;
+        }
+        const timeoutErr = new Error(`Lock timeout: ${path.basename(lockFile)}`);
+        timeoutErr.code = 'LOCK_TIMEOUT';
+        return {
+          acquired: false,
+          token: '',
+          lockFile,
+          error: timeoutErr,
+          release: () => false
+        };
       }
       sleepSpinMs(8);
     }
   }
+}
 
-  try {
-    return fn();
-  } finally {
-    try {
-      const raw = fs.readFileSync(lockPath, 'utf8');
-      const parsed = JSON.parse(raw);
-      if (!parsed || parsed.token === token || parsed.pid === process.pid) {
-        fs.unlinkSync(lockPath);
-      }
-    } catch (_) {
-      try { fs.unlinkSync(lockPath); } catch (_2) {}
-    }
+function withExclusiveLock(lockFile, opts, fn) {
+  let actualOpts = opts;
+  let actualFn = fn;
+  if (typeof opts === 'function') {
+    actualFn = opts;
+    actualOpts = {};
   }
+  const lock = acquireExclusiveLock(lockFile, actualOpts);
+  if (!lock.acquired) {
+    throw lock.error || Object.assign(new Error(`Lock timeout: ${path.basename(lockFile)}`), { code: 'LOCK_TIMEOUT' });
+  }
+  try {
+    return actualFn(lock);
+  } finally {
+    lock.release();
+  }
+}
+
+async function withExclusiveLockAsync(lockFile, opts, asyncFn) {
+  let actualOpts = opts;
+  let actualFn = asyncFn;
+  if (typeof opts === 'function') {
+    actualFn = opts;
+    actualOpts = {};
+  }
+  const lock = acquireExclusiveLock(lockFile, actualOpts);
+  if (!lock.acquired) {
+    throw lock.error || Object.assign(new Error(`Lock timeout: ${path.basename(lockFile)}`), { code: 'LOCK_TIMEOUT' });
+  }
+  try {
+    return await actualFn(lock);
+  } finally {
+    lock.release();
+  }
+}
+
+function withFileLockSync(lockPath, fn, opts = {}) {
+  const staleMs = Math.max(500, Number(opts && opts.staleMs) || 5000);
+  const timeoutMs = Math.max(20, Number(opts && (opts.timeoutMs !== undefined ? opts.timeoutMs : opts.maxWaitMs)) || DEFAULT_LOCK_WAIT_MS);
+  return withExclusiveLock(lockPath, { staleMs, timeoutMs }, fn);
 }
 
 function writeJsonAtomicSync(filePath, dataObj) {
@@ -143,7 +464,26 @@ function writeJsonAtomicSync(filePath, dataObj) {
   fs.mkdirSync(dir, { recursive: true });
   const tmp = `${filePath}.${process.pid}.${Math.random().toString(36).slice(2, 7)}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(dataObj), { encoding: 'utf8', mode: 0o600 });
-  fs.renameSync(tmp, filePath);
+  let lastErr = null;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      fs.renameSync(tmp, filePath);
+      lastErr = null;
+      break;
+    } catch (err) {
+      lastErr = err;
+      const code = err && err.code;
+      if ((code === 'EPERM' || code === 'EBUSY') && attempt < 2) {
+        sleepSpinMs(20);
+        continue;
+      }
+      break;
+    }
+  }
+  if (lastErr) {
+    try { fs.unlinkSync(tmp); } catch (_) {}
+    throw lastErr;
+  }
 }
 
 /**
@@ -253,15 +593,22 @@ function isClassicIdeOpen(configDir, nowMs = Date.now()) {
 async function decryptWithLockedRunnerReplay(configDir, e2eeLib, e2eeKey, envelope, decryptOpts = {}) {
   const replayFile = path.join(configDir, 'runner-replay-in.json');
   const lockFile = path.join(configDir, 'runner-replay-in.lock');
+  const deferCommit = Boolean(decryptOpts && decryptOpts.commit === false);
 
-  // Decrypt ciphertext first (CPU-only WebCrypto), then atomically check & commit replay state under lock
+  // Decrypt ciphertext first (CPU-only WebCrypto), then validate replay state under lock
   const plain = await e2eeLib.decryptJson(e2eeKey, envelope, {
     deviceId: decryptOpts.deviceId,
     expectedDirection: decryptOpts.expectedDirection || 'phone2pc',
     expectedSenderId: decryptOpts.expectedSenderId
   });
 
-  withFileLockSync(lockFile, () => {
+  const dir = String(envelope.dir || decryptOpts.expectedDirection || 'phone2pc');
+  const sid = typeof envelope.sid === 'string' ? envelope.sid : '';
+  const seq = Number(envelope.seq);
+  const streamKey = `${decryptOpts.deviceId}|${dir}|${sid}`;
+  const seenKey = `__seen__|${streamKey}`;
+
+  function readAndValidateReplayState() {
     let stateObj = {};
     try {
       if (fs.existsSync(replayFile)) {
@@ -275,12 +622,6 @@ async function decryptWithLockedRunnerReplay(configDir, e2eeLib, e2eeKey, envelo
       }
     } catch (_) {}
 
-    const dir = String(envelope.dir || decryptOpts.expectedDirection || 'phone2pc');
-    const sid = typeof envelope.sid === 'string' ? envelope.sid : '';
-    const seq = Number(envelope.seq);
-    const streamKey = `${decryptOpts.deviceId}|${dir}|${sid}`;
-    const seenKey = `__seen__|${streamKey}`;
-
     const prevMax = Number.isSafeInteger(stateObj[streamKey]) && stateObj[streamKey] > 0
       ? stateObj[streamKey]
       : 0;
@@ -291,7 +632,6 @@ async function decryptWithLockedRunnerReplay(configDir, e2eeLib, e2eeKey, envelo
         if (Number.isSafeInteger(n) && n > 0) seenSet.add(n);
       }
     } else if (prevMax > 0) {
-      // Legacy upgrade: when no explicit window array existed yet, treat <= prevMax as already consumed
       if (seq <= prevMax) {
         const err = new Error(`Replay blocked: seq ${seq} <= ${prevMax}`);
         err.code = 'REPLAY_DETECTED';
@@ -307,6 +647,10 @@ async function decryptWithLockedRunnerReplay(configDir, e2eeLib, e2eeKey, envelo
       throw err;
     }
 
+    return { stateObj, prevMax, seenSet };
+  }
+
+  function applyAndWriteReplayState(stateObj, prevMax, seenSet) {
     const nextMax = Math.max(prevMax, seq);
     const nextFloor = Math.max(0, nextMax - RUNNER_REPLAY_WINDOW);
     seenSet.add(seq);
@@ -317,9 +661,134 @@ async function decryptWithLockedRunnerReplay(configDir, e2eeLib, e2eeKey, envelo
     stateObj[streamKey] = nextMax;
     stateObj[seenKey] = prunedSeen;
     writeJsonAtomicSync(replayFile, stateObj);
-  });
+  }
+
+  const lockOpts = (decryptOpts && decryptOpts.lockTimeoutMs !== undefined)
+    ? { timeoutMs: decryptOpts.lockTimeoutMs }
+    : {};
+
+  if (deferCommit) {
+    withFileLockSync(lockFile, () => {
+      readAndValidateReplayState();
+    }, lockOpts);
+    let committed = false;
+    const commitReplay = () => {
+      if (committed) return true;
+      return withFileLockSync(lockFile, () => {
+        if (committed) return true;
+        let stateObj = {};
+        try {
+          if (fs.existsSync(replayFile)) {
+            const raw = fs.readFileSync(replayFile, 'utf8').trim();
+            if (raw) {
+              const parsed = JSON.parse(raw);
+              if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+                stateObj = parsed;
+              }
+            }
+          }
+        } catch (_) {}
+        const prevMax = Number.isSafeInteger(stateObj[streamKey]) && stateObj[streamKey] > 0
+          ? stateObj[streamKey]
+          : 0;
+        const rawSeen = Array.isArray(stateObj[seenKey]) ? stateObj[seenKey] : null;
+        const seenSet = new Set();
+        if (rawSeen) {
+          for (const n of rawSeen) {
+            if (Number.isSafeInteger(n) && n > 0) seenSet.add(n);
+          }
+        } else if (prevMax > 0) {
+          seenSet.add(prevMax);
+        }
+        applyAndWriteReplayState(stateObj, prevMax, seenSet);
+        committed = true;
+        return true;
+      }, lockOpts);
+    };
+    return { plain, commitReplay };
+  }
+
+  withFileLockSync(lockFile, () => {
+    const { stateObj, prevMax, seenSet } = readAndValidateReplayState();
+    applyAndWriteReplayState(stateObj, prevMax, seenSet);
+  }, lockOpts);
 
   return plain;
+}
+
+function sanitizeAckIds(rawIds) {
+  if (!Array.isArray(rawIds)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const r of rawIds) {
+    const n = Number(r);
+    if (Number.isSafeInteger(n) && n > 0 && !seen.has(n)) {
+      seen.add(n);
+      out.push(n);
+      if (out.length >= MAX_PENDING_ACKS) break;
+    }
+  }
+  return out;
+}
+
+function readPendingAcks(configDir) {
+  if (!configDir) return [];
+  const ackFile = path.join(configDir, 'pending-acks.json');
+  try {
+    if (!fs.existsSync(ackFile)) return [];
+    const parsed = JSON.parse(fs.readFileSync(ackFile, 'utf8'));
+    return sanitizeAckIds(parsed && parsed.ids);
+  } catch (_) {
+    return [];
+  }
+}
+
+function recordPendingAcks(configDir, newIds) {
+  const cleanNew = sanitizeAckIds(newIds);
+  if (!configDir || cleanNew.length === 0) return readPendingAcks(configDir);
+  const ackFile = path.join(configDir, 'pending-acks.json');
+  const lockFile = path.join(configDir, 'pending-acks.lock');
+  try {
+    return withExclusiveLock(lockFile, { staleMs: 5000, timeoutMs: 800 }, () => {
+      let prev = [];
+      try {
+        if (fs.existsSync(ackFile)) {
+          const parsed = JSON.parse(fs.readFileSync(ackFile, 'utf8'));
+          prev = sanitizeAckIds(parsed && parsed.ids);
+        }
+      } catch (_) {}
+      const merged = sanitizeAckIds([...prev, ...cleanNew]).slice(-MAX_PENDING_ACKS);
+      writeJsonAtomicSync(ackFile, { ids: merged, updatedAt: Date.now() });
+      return merged;
+    });
+  } catch (_) {
+    return cleanNew;
+  }
+}
+
+function clearPendingAcks(configDir, ackedIds) {
+  const cleanAcked = sanitizeAckIds(ackedIds);
+  if (!configDir || cleanAcked.length === 0) return;
+  const ackFile = path.join(configDir, 'pending-acks.json');
+  const lockFile = path.join(configDir, 'pending-acks.lock');
+  try {
+    if (!fs.existsSync(ackFile)) return;
+    const removeSet = new Set(cleanAcked);
+    withExclusiveLock(lockFile, { staleMs: 5000, timeoutMs: 800 }, () => {
+      if (!fs.existsSync(ackFile)) return;
+      let prev = [];
+      try {
+        const parsed = JSON.parse(fs.readFileSync(ackFile, 'utf8'));
+        prev = sanitizeAckIds(parsed && parsed.ids);
+      } catch (_) {}
+      const rem = prev.filter((id) => !removeSet.has(id));
+      if (rem.length === 0) {
+        try { fs.unlinkSync(ackFile); } catch (_) {}
+      } else {
+        writeJsonAtomicSync(ackFile, { ids: rem, updatedAt: Date.now() });
+      }
+    });
+  } catch (_) {}
 }
 
 function canonicalizeLocalWorkspacePath(rawFsPath, platform = process.platform, realpathFn = null) {
@@ -809,17 +1278,27 @@ function lookupWorkspaceIdByRunnerSession(configDir, sessionId, now = Date.now()
 }
 
 module.exports = {
+  HOOK_VERSION,
+  HOOK_BUILD,
   WORKSPACE_TTL_MS,
   LEADER_TTL_MS,
   SESSION_TTL_MS,
   RUNNER_REPLAY_WINDOW,
   isPidAlive,
+  isTransientLockError,
+  computeCurrentBootEpochMs,
+  acquireExclusiveLock,
+  withExclusiveLock,
+  withExclusiveLockAsync,
   withFileLockSync,
   writeJsonAtomicSync,
   nextLockedOutSeq,
   nextLockedWatcherOutSeq,
   isClassicIdeOpen,
   decryptWithLockedRunnerReplay,
+  readPendingAcks,
+  recordPendingAcks,
+  clearPendingAcks,
   canonicalizeLocalWorkspacePath,
   computeWorkspaceId,
   isRemoteOrVirtualWorkspaceFolder,

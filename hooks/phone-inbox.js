@@ -17,12 +17,21 @@
 
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 let reactivationLedger = null;
 try {
   reactivationLedger = require('./reactivation-ledger');
 } catch (_) {}
+let coord = null;
+for (const cand of ['./multi-window-coord', '../lib/multi-window-coord', '../extension/lib/multi-window-coord']) {
+  try {
+    coord = require(cand);
+    break;
+  } catch (_) {}
+}
 
-const HOOK_VERSION = '2.0.40';
+const HOOK_VERSION = '2.0.41';
+const HOOK_BUILD = 2041;
 const INBOX_RETENTION_MS = 72 * 60 * 60 * 1000;
 const INBOX_MAX_ITEMS = 200;
 const UNDECRYPTED_MAX_ITEMS = 50;
@@ -30,6 +39,7 @@ const LOCK_STALE_MS = 10000;
 const LOCK_WAIT_BUDGET_MS = 1200;
 const VERSION_CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000;
 const DEFAULT_CLI_UPDATE_CMD = 'npm install -g github:PrySky-Labs/agent-remote && agent-remote setup';
+const VALID_BG_STATUSES = new Set(['running', 'done', 'error', 'replay_skipped', 'needs_workspace_choice']);
 
 const PHONE_INBOX_EN = {
   fromPhone: 'From phone',
@@ -90,62 +100,165 @@ function writeAtomicSync(targetPath, content) {
   }
 }
 
-function withInboxLock(cfgDir, fn) {
-  fs.mkdirSync(cfgDir, { recursive: true });
-  const lockFile = path.join(cfgDir, 'phone-inbox.lock');
-  const deadline = Date.now() + LOCK_WAIT_BUDGET_MS;
-  const token = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-  let locked = false;
+function standaloneTryEvictWithGuard(lockFile, staleMs) {
+  const inspect = (tsNow) => {
+    let st = null;
+    try {
+      st = fs.statSync(lockFile);
+    } catch (e) {
+      if (e && e.code === 'ENOENT') return { missing: true, isStale: false, lockTok: '', mtimeMs: 0 };
+      return { missing: false, isStale: false, lockTok: '', mtimeMs: 0 };
+    }
+    const mtimeMs = Number(st.mtimeMs || 0);
+    let lockPid = 0;
+    let lockTs = 0;
+    let lockTok = '';
+    let parseOk = false;
+    try {
+      const parsed = JSON.parse(fs.readFileSync(lockFile, 'utf8').trim());
+      if (parsed && typeof parsed === 'object') {
+        parseOk = true;
+        lockPid = Number(parsed.pid) || 0;
+        lockTs = Number(parsed.ts || parsed.startedAt) || 0;
+        lockTok = typeof parsed.token === 'string' ? parsed.token : '';
+      }
+    } catch (_) {}
+    const refTs = parseOk && lockTs > 0 ? lockTs : mtimeMs;
+    const deadAge = Math.max(tsNow - mtimeMs, lockTs > 0 ? (tsNow - lockTs) : 0);
+    const isStale = !parseOk
+      ? (tsNow - mtimeMs) > Math.max(3000, staleMs)
+      : ((tsNow - refTs) > staleMs || (lockPid > 0 && lockPid !== process.pid && !isPidAlive(lockPid) && deadAge > 500));
+    return { missing: false, isStale, parseOk, lockPid, lockTs, lockTok, mtimeMs };
+  };
 
-  while (!locked) {
+  const now0 = Date.now();
+  const pre = inspect(now0);
+  if (pre.missing) return true;
+  if (!pre.isStale) return false;
+
+  const evictGuard = `${lockFile}.evict`;
+  let guardHeld = false;
+  for (let a = 0; a < 2; a++) {
+    try {
+      const gfd = fs.openSync(evictGuard, 'wx', 0o600);
+      try { fs.writeSync(gfd, JSON.stringify({ pid: process.pid, ts: Date.now() }), 0, 'utf8'); } finally { fs.closeSync(gfd); }
+      guardHeld = true;
+      break;
+    } catch (ge) {
+      if (!ge || ge.code !== 'EEXIST') return false;
+      if (a === 0) {
+        try {
+          const gst = fs.statSync(evictGuard);
+          if ((Date.now() - Number(gst.mtimeMs || 0)) > 5000) {
+            const oldG = `${evictGuard}.old.${process.pid}.${Math.random().toString(36).slice(2, 8)}.tmp`;
+            fs.renameSync(evictGuard, oldG);
+            try { fs.unlinkSync(oldG); } catch (_) {}
+            continue;
+          }
+        } catch (eG) {
+          if (eG && eG.code === 'ENOENT') continue;
+        }
+      }
+      return false;
+    }
+  }
+  if (!guardHeld) return false;
+
+  try {
+    const inside = inspect(Date.now());
+    if (inside.missing) return true;
+    if (!inside.isStale) return false;
+    if (pre.lockTok) {
+      if (inside.lockTok !== pre.lockTok) return false;
+    } else if (pre.parseOk) {
+      if (!inside.parseOk || inside.lockTok || inside.lockPid !== pre.lockPid || inside.lockTs !== pre.lockTs) {
+        return false;
+      }
+    } else if (inside.parseOk || inside.lockTok || (Date.now() - inside.mtimeMs) <= Math.max(3000, staleMs)) {
+      return false;
+    }
+    const trash = `${lockFile}.stale.${process.pid}.${Math.random().toString(36).slice(2, 8)}.tmp`;
+    try {
+      fs.renameSync(lockFile, trash);
+    } catch (eRen) {
+      if (eRen && eRen.code === 'ENOENT') return true;
+      return false;
+    }
+    try { fs.unlinkSync(trash); } catch (_) {}
+    return true;
+  } finally {
+    try { fs.unlinkSync(evictGuard); } catch (_) {}
+  }
+}
+
+function standaloneAcquireExclusiveLock(lockFile, staleMs = LOCK_STALE_MS, timeoutMs = LOCK_WAIT_BUDGET_MS) {
+  fs.mkdirSync(path.dirname(lockFile), { recursive: true });
+  const start = Date.now();
+  const deadline = start + Math.max(0, Number(timeoutMs) || 0);
+  const token = `${process.pid}-${start}-${crypto.randomBytes(6).toString('hex')}`;
+
+  while (true) {
+    const now = Date.now();
     try {
       const fd = fs.openSync(lockFile, 'wx', 0o600);
       try {
-        fs.writeSync(fd, JSON.stringify({ pid: process.pid, ts: Date.now(), token }), 0, 'utf8');
+        fs.writeSync(fd, JSON.stringify({ pid: process.pid, token, ts: now, startedAt: now }), 0, 'utf8');
       } finally {
         fs.closeSync(fd);
       }
-      locked = true;
-      break;
-    } catch (err) {
-      if (!err || err.code !== 'EEXIST') break;
-      let brokeStale = false;
-      try {
-        const st = fs.statSync(lockFile);
-        let lockPid = 0;
-        let lockTs = Number(st.mtimeMs || 0);
-        try {
-          const parsed = JSON.parse(fs.readFileSync(lockFile, 'utf8'));
-          if (parsed && typeof parsed === 'object') {
-            lockPid = Number(parsed.pid) || 0;
-            if (Number(parsed.ts) > 0) lockTs = Number(parsed.ts);
+      let released = false;
+      return {
+        acquired: true,
+        token,
+        release: () => {
+          if (released) return false;
+          released = true;
+          try {
+            const parsed = JSON.parse(fs.readFileSync(lockFile, 'utf8').trim());
+            if (!parsed || parsed.token !== token) return false;
+            const relTmp = `${lockFile}.rel.${process.pid}.${Math.random().toString(36).slice(2, 8)}.tmp`;
+            fs.renameSync(lockFile, relTmp);
+            try { fs.unlinkSync(relTmp); } catch (_) {}
+            return true;
+          } catch (_) {
+            return false;
           }
-        } catch (_) {}
-        if ((Date.now() - lockTs) > LOCK_STALE_MS || (lockPid > 0 && !isPidAlive(lockPid))) {
-          try { fs.unlinkSync(lockFile); brokeStale = true; } catch (_) {}
         }
-      } catch (e2) {
-        if (e2 && e2.code === 'ENOENT') brokeStale = true;
+      };
+    } catch (err) {
+      if (!err || (err.code !== 'EEXIST' && err.code !== 'EPERM' && err.code !== 'EBUSY')) {
+        return { acquired: false, error: err || new Error('Lock open failed'), release: () => false };
       }
-      if (brokeStale) continue;
-      if (Date.now() >= deadline) break;
-      sleepSyncMs(10);
+      if (err.code === 'EEXIST' && standaloneTryEvictWithGuard(lockFile, staleMs)) {
+        continue;
+      }
+      if (Date.now() >= deadline) {
+        const timeoutErr = new Error(`Lock timeout: ${path.basename(lockFile)}`);
+        timeoutErr.code = 'LOCK_TIMEOUT';
+        return { acquired: false, error: timeoutErr, release: () => false };
+      }
+      sleepSyncMs(8);
     }
   }
+}
 
+function withInboxLock(cfgDir, fn, opts = {}) {
+  fs.mkdirSync(cfgDir, { recursive: true });
+  const lockFile = path.join(cfgDir, 'phone-inbox.lock');
+  const staleMs = opts && opts.staleMs !== undefined ? Number(opts.staleMs) : LOCK_STALE_MS;
+  const timeoutMs = opts && opts.timeoutMs !== undefined ? Number(opts.timeoutMs) : LOCK_WAIT_BUDGET_MS;
+
+  if (coord && typeof coord.withExclusiveLock === 'function') {
+    return coord.withExclusiveLock(lockFile, { staleMs, timeoutMs }, fn);
+  }
+  const lock = standaloneAcquireExclusiveLock(lockFile, staleMs, timeoutMs);
+  if (!lock.acquired) {
+    throw lock.error || Object.assign(new Error('Lock timeout: phone-inbox.lock'), { code: 'LOCK_TIMEOUT' });
+  }
   try {
     return fn();
   } finally {
-    if (locked) {
-      try {
-        const cur = JSON.parse(fs.readFileSync(lockFile, 'utf8'));
-        if (!cur || cur.token === token || cur.pid === process.pid) {
-          fs.unlinkSync(lockFile);
-        }
-      } catch (_) {
-        try { fs.unlinkSync(lockFile); } catch (_2) {}
-      }
-    }
+    lock.release();
   }
 }
 
@@ -227,9 +340,7 @@ function readInboxEntriesUnlocked(cfgDir, now = Date.now()) {
       const sentAt = Number(obj.sentAt) || Number(obj.claimedAt) || 0;
       if (qid <= 0 || sentAt < cutoff) continue;
       const rawBgStatus = String(obj.bgStatus || '').trim().toLowerCase();
-      const bgStatus = (rawBgStatus === 'running' || rawBgStatus === 'done' || rawBgStatus === 'error')
-        ? rawBgStatus
-        : '';
+      const bgStatus = VALID_BG_STATUSES.has(rawBgStatus) ? rawBgStatus : '';
       out.push({
         queueId: qid,
         sentAt,
@@ -319,6 +430,18 @@ function appendUndecryptedBackupUnlocked(cfgDir, backupItems, now = Date.now()) 
   writeAtomicSync(file, sliced.map(x => JSON.stringify(x)).join('\n') + '\n');
 }
 
+function appendUndecryptedBackup(cfgDir, backupItems, now = Date.now(), opts = {}) {
+  if (!cfgDir || !Array.isArray(backupItems) || backupItems.length === 0) return;
+  return withInboxLock(cfgDir, () => appendUndecryptedBackupUnlocked(cfgDir, backupItems, now), opts);
+}
+
+function hasClaimedQueueId(cfgDir, queueId, now = Date.now()) {
+  const qid = Number(queueId) || 0;
+  if (!cfgDir || qid <= 0) return false;
+  const entries = readInboxEntriesUnlocked(cfgDir, now);
+  return entries.some((e) => e.queueId === qid);
+}
+
 function appendClaimedItems(cfgDir, rawItems, opts = {}) {
   if (!Array.isArray(rawItems) || rawItems.length === 0) return [];
   const now = Number(opts.now) > 0 ? Number(opts.now) : Date.now();
@@ -329,25 +452,32 @@ function appendClaimedItems(cfgDir, rawItems, opts = {}) {
     const entries = readInboxEntriesUnlocked(cfgDir, now);
     const byId = new Map(entries.map(e => [e.queueId, e]));
     const added = [];
+    const sameEnvExistingIds = [];
     const undecryptedBackups = [];
 
     for (const item of rawItems) {
       const qid = Number(item && item.queueId) || 0;
       if (qid <= 0) continue;
       if (byId.has(qid)) {
-        added.push(byId.get(qid));
+        const existing = byId.get(qid);
+        if (existing && existing.claimedEnv === claimedEnv) {
+          sameEnvExistingIds.push(qid);
+        }
+        // Fix 2A-7: NEVER push an already-claimed queueId into `added` for re-execution!
         continue;
       }
       const sentAt = Number(item.sentAt || item.createdAt) || now;
       const claimedAt = Number(item.claimedAt) || now;
       const decryptError = Boolean(item.decryptError);
-      const fullText = decryptError ? '' : String(item.text || '').trim().slice(0, 16384);
-      const preview = decryptError
+      const rawBgSt = String(item.bgStatus || opts.bgStatus || '').trim().toLowerCase();
+      const isReplaySkipped = rawBgSt === 'replay_skipped';
+      const fullText = (decryptError || isReplaySkipped) ? '' : String(item.text || '').trim().slice(0, 16384);
+      const preview = (decryptError || isReplaySkipped)
         ? ''
         : fullText.replace(/\s+/g, ' ').trim().slice(0, 200);
-      const alreadyBg = Boolean(item.alreadyExecutedInBackground || opts.alreadyExecutedInBackground);
-      const rawBgSt = String(item.bgStatus || opts.bgStatus || (alreadyBg ? 'done' : '')).trim().toLowerCase();
-      const bgStatus = (rawBgSt === 'running' || rawBgSt === 'done' || rawBgSt === 'error') ? rawBgSt : '';
+      const alreadyBg = Boolean(item.alreadyExecutedInBackground || opts.alreadyExecutedInBackground || isReplaySkipped);
+      const effectiveRawBg = rawBgSt || (alreadyBg ? 'done' : '');
+      const bgStatus = VALID_BG_STATUSES.has(effectiveRawBg) ? effectiveRawBg : '';
       const rec = {
         queueId: qid,
         sentAt,
@@ -362,7 +492,11 @@ function appendClaimedItems(cfgDir, rawItems, opts = {}) {
       if (bgStatus) rec.bgStatus = bgStatus;
       entries.push(rec);
       byId.set(qid, rec);
-      added.push(rec);
+      if (!isReplaySkipped) {
+        added.push(rec);
+      } else {
+        sameEnvExistingIds.push(qid);
+      }
       if (decryptError && item.rawEnvelope) {
         const bkp = {
           queueId: qid,
@@ -389,6 +523,7 @@ function appendClaimedItems(cfgDir, rawItems, opts = {}) {
     const cur = readCursorUnlocked(cfgDir, claimedEnv);
     const seen = new Set(cur.seenQueueIds);
     for (const rec of added) seen.add(rec.queueId);
+    for (const eid of sameEnvExistingIds) seen.add(eid);
     writeCursorUnlocked(cfgDir, claimedEnv, seen, activeIds, now);
 
     if (added.length > 0 && reactivationLedger && typeof reactivationLedger.markFirstMobileCommand === 'function') {
@@ -396,7 +531,7 @@ function appendClaimedItems(cfgDir, rawItems, opts = {}) {
     }
 
     return added;
-  });
+  }, opts.lockOpts);
 }
 
 function updateClaimedItemStatus(cfgDir, queueId, patch = {}, now = Date.now()) {
@@ -412,7 +547,7 @@ function updateClaimedItemStatus(cfgDir, queueId, patch = {}, now = Date.now()) 
         }
         if (typeof patch.bgStatus === 'string') {
           const st = patch.bgStatus.trim().toLowerCase();
-          if (st === 'running' || st === 'done' || st === 'error') {
+          if (VALID_BG_STATUSES.has(st)) {
             e.bgStatus = st;
           }
         }
@@ -439,6 +574,10 @@ function consumeUnseenCopiesForEnv(cfgDir, envKey, now = Date.now()) {
     const unseen = [];
 
     for (const e of entries) {
+      if (e.bgStatus === 'replay_skipped') {
+        seen.add(e.queueId);
+        continue;
+      }
       if (e.claimedEnv === cleanEnv) {
         seen.add(e.queueId);
         continue;
@@ -681,6 +820,7 @@ function buildDeliveryPayload(opts = {}) {
 
 module.exports = {
   HOOK_VERSION,
+  HOOK_BUILD,
   INBOX_RETENTION_MS,
   INBOX_MAX_ITEMS,
   LOCK_STALE_MS,
@@ -691,7 +831,9 @@ module.exports = {
   sanitizeEnvKey,
   resolveClaimedEnvKey,
   resolveEnvDisplayLabel,
+  hasClaimedQueueId,
   appendClaimedItems,
+  appendUndecryptedBackup,
   updateClaimedItemStatus,
   consumeUnseenCopiesForEnv,
   formatDayTimeLocal,

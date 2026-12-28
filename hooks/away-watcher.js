@@ -7,7 +7,7 @@
  * Responsibilities:
  *  1. `--boot` trampoline: spawns detached `away-watcher.js` with `windowsHide: true` in <20ms and exits 0.
  *  2. Single-instance lock (`<cfgDir>/away-watcher.lock`) + status file (`<cfgDir>/away-watcher-state.json`).
- *  3. Exits cleanly (0 idle sockets) if `awayWatcherEnabled === false`, `enabled === false`, or unpaired.
+ *  3. Exits cleanly (0 idle sockets) if `awayWatcherEnabled !== true`, `enabled === false`, or unpaired.
  *  4. Connects an idle sleeping WebSocket (`/v2/ws?deviceId=...&role=watcher`) with `{ type: 'auth', role: 'watcher' }`,
  *     50s `'ping'` heartbeat, 2s..30s jittered reconnect, indefinite AC `keep-awake` (<20% battery auto-release),
  *     6h `/v2/hook-manifest` version check, and clean RFC-6455 close frame (`0x88`) on shutdown for <=1s sleep status.
@@ -64,11 +64,14 @@ try {
   HOOK_I18N = {};
 }
 
+const HOOK_VERSION = '2.0.41';
+const HOOK_BUILD = 2041;
 const DEFAULT_RELAY_URL = 'https://remote.prysky.com';
 const PING_INTERVAL_MS = 50 * 1000;
 const HOOK_MANIFEST_CHECK_MS = 6 * 60 * 60 * 1000;
 const AGENTS_SYNC_INTERVAL_MS = 15 * 60 * 1000;
-const STOP_POLL_MS = 250;
+const STOP_POLL_MS = 200;
+const DEFAULT_KEEPAWAKE_SYNC_MS = 60 * 1000;
 const DEFAULT_RELOAD_CHECK_MS = 5000;
 const DEFAULT_IDE_YIELD_MS = 2500;
 const DEFAULT_PROMPT_YIELD_MS = 1500;
@@ -122,6 +125,32 @@ function computeRuntimeBundleHash(runtimeDir = __dirname) {
   }
 }
 
+function computeRuntimeReloadSignature(runtimeDir = __dirname, cfgDir = runtimeDir) {
+  try {
+    // Theme C (2B-R2-2 & 2B-R2-3): Never hot-reload while `runtime-update.lock` or `runtime-staging` is active!
+    for (const d of [cfgDir, runtimeDir]) {
+      if (!d) continue;
+      if (fs.existsSync(path.join(d, 'runtime-update.lock')) || fs.existsSync(path.join(d, 'runtime-staging'))) {
+        return '';
+      }
+    }
+    const bundleHash = computeRuntimeBundleHash(runtimeDir);
+    if (!bundleHash) return '';
+    const manifestPath = path.join(cfgDir || runtimeDir, 'runtime-manifest.json');
+    if (fs.existsSync(manifestPath)) {
+      const manRaw = fs.readFileSync(manifestPath, 'utf8').trim();
+      if (!manRaw) return '';
+      const parsed = JSON.parse(manRaw);
+      if (!parsed || typeof parsed !== 'object' || !parsed.version) return '';
+      const manSig = crypto.createHash('sha256').update(manRaw, 'utf8').digest('hex');
+      return `${manSig}:${bundleHash}`;
+    }
+    return bundleHash;
+  } catch (_) {
+    return '';
+  }
+}
+
 const ALLOWED_FAMILY_PRODUCTS = {
   quota: { key: 'quota', extId: 'PRYSKY-Studio.token-limits-monitor', url: 'https://prysky.com/extensions/ai-usage-cost-quota/' },
   mic: { key: 'mic', extId: 'PRYSKY-Studio.gemini-voice-mic', url: 'https://prysky.com/extensions/ai-voice-mic/' },
@@ -130,6 +159,7 @@ const ALLOWED_FAMILY_PRODUCTS = {
   tokens: { key: 'tokens', extId: 'PRYSKY-Studio.context-copy-tokens', url: 'https://prysky.com/extensions/token-saver/' },
   sync: { key: 'sync', extId: 'PRYSKY-Studio.settings-sync-ide', url: 'https://prysky.com/extensions/ide-settings-sync/' },
   format: { key: 'format', extId: 'PRYSKY-Studio.format-layout-toggles', url: 'https://prysky.com/extensions/format-layout-toggles/' },
+  pack: { key: 'pack', extId: 'PRYSKY-Studio.ai-agent-pack', url: 'https://prysky.com/extensions/ai-agent-pack/' },
   'prysky-studio.token-limits-monitor': { key: 'quota', extId: 'PRYSKY-Studio.token-limits-monitor', url: 'https://prysky.com/extensions/ai-usage-cost-quota/' },
   'prysky-studio.ai-usage-cost-quota': { key: 'quota', extId: 'PRYSKY-Studio.token-limits-monitor', url: 'https://prysky.com/extensions/ai-usage-cost-quota/' },
   'prysky-studio.gemini-voice-mic': { key: 'mic', extId: 'PRYSKY-Studio.gemini-voice-mic', url: 'https://prysky.com/extensions/ai-voice-mic/' },
@@ -140,6 +170,7 @@ const ALLOWED_FAMILY_PRODUCTS = {
   'prysky-studio.context-copy-tokens': { key: 'tokens', extId: 'PRYSKY-Studio.context-copy-tokens', url: 'https://prysky.com/extensions/token-saver/' },
   'prysky-studio.settings-sync-ide': { key: 'sync', extId: 'PRYSKY-Studio.settings-sync-ide', url: 'https://prysky.com/extensions/ide-settings-sync/' },
   'prysky-studio.format-layout-toggles': { key: 'format', extId: 'PRYSKY-Studio.format-layout-toggles', url: 'https://prysky.com/extensions/format-layout-toggles/' },
+  'prysky-studio.ai-agent-pack': { key: 'pack', extId: 'PRYSKY-Studio.ai-agent-pack', url: 'https://prysky.com/extensions/ai-agent-pack/' },
   'prysky-studio.ai-agent-remote-control': { key: 'remote', extId: 'PRYSKY-Studio.ai-agent-remote-control', url: 'https://prysky.com/extensions/ai-agent-remote-control/' }
 };
 
@@ -193,7 +224,10 @@ function resolveTrustedRelayUrl(rawUrl) {
 }
 
 function buildWatcherUserAgent(cfg) {
-  const ver = String((cfg && cfg.extVersion) || phoneInbox.HOOK_VERSION || '2.0.40').replace(/[^0-9A-Za-z._-]/g, '') || '2.0.40';
+  const ver = String((cfg && cfg.extVersion) || phoneInbox.HOOK_VERSION || HOOK_VERSION).replace(/[^0-9A-Za-z._-]/g, '') || HOOK_VERSION;
+  if (cfg && cfg.telemetryEnabled === false) {
+    return `PRYSKY-Studio-AgentRemote/${ver} (BackgroundWatcher)`;
+  }
   const ed = String((cfg && cfg.edition) || 'intl').replace(/[^0-9A-Za-z_-]/g, '') || 'intl';
   const st = (cfg && cfg.store === 'ms') ? 'ms' : 'ovsx';
   const coh = (cfg && (cfg.cohort === 'd0' || cfg.cohort === 'legacy' || cfg.cohort === 'ret')) ? cfg.cohort : 'ret';
@@ -731,25 +765,23 @@ async function runWatcherDaemon() {
   const stateFile = path.join(cfgDir, 'away-watcher-state.json');
   const stopFlagFile = path.join(cfgDir, 'away-watcher.stop');
 
-  // Single-instance check with boot-epoch stale-lock validation (handles hard power loss & OS PID reuse)
-  const existingLock = readJsonSafe(lockFile);
-  if (
-    existingLock &&
-    Number(existingLock.pid) > 0 &&
-    Number(existingLock.pid) !== process.pid &&
-    isWatcherLockFreshForCurrentBoot(existingLock)
-  ) {
+  // Theme B (2B-R1-3): Atomic single-instance daemon lock (`wx` + boot-epoch stale eviction)
+  const daemonLock = coord.acquireExclusiveLock(lockFile, {
+    checkBootEpoch: true,
+    staleMs: 0,
+    timeoutMs: 200
+  });
+  if (!daemonLock.acquired) {
     process.exit(0);
     return;
   }
 
-  const startedAt = Date.now();
-  const bootEpochMs = getOsBootEpochMs(startedAt);
-  const startupBundleHash = computeRuntimeBundleHash(__dirname);
+  const startedAt = daemonLock.startedAt || Date.now();
+  const bootEpochMs = daemonLock.bootEpochMs || getOsBootEpochMs(startedAt);
+  const startupReloadSignature = computeRuntimeReloadSignature(__dirname, cfgDir);
   try {
     if (fs.existsSync(stopFlagFile)) fs.unlinkSync(stopFlagFile);
   } catch (_) {}
-  coord.writeJsonAtomicSync(lockFile, { pid: process.pid, startedAt, bootEpochMs });
 
   const updateWatcherState = (patch) => {
     try {
@@ -762,23 +794,19 @@ async function runWatcherDaemon() {
       }));
     } catch (_) {}
   };
-  updateWatcherState({ connected: false, wsState: 'starting' });
+  updateWatcherState({ connected: false, wsState: 'starting', keepAwakePid: 0 });
 
   const cleanupLockFiles = () => {
-    for (const f of [lockFile, stateFile, stopFlagFile]) {
+    try { daemonLock.release(); } catch (_) {}
+    for (const f of [stateFile, stopFlagFile]) {
       try {
-        if (!fs.existsSync(f)) continue;
-        if (f === lockFile) {
-          const cur = readJsonSafe(lockFile);
-          if (cur && Number(cur.pid) && Number(cur.pid) !== process.pid) continue;
-        }
-        fs.unlinkSync(f);
+        if (fs.existsSync(f)) fs.unlinkSync(f);
       } catch (_) {}
     }
   };
 
   let cfg = readJsonSafe(path.join(cfgDir, 'config.json'));
-  if (!cfg || cfg.enabled === false || cfg.awayWatcherEnabled === false || !cfg.pcToken || !cfg.deviceId || !cfg.e2eeKey) {
+  if (!cfg || cfg.enabled === false || cfg.awayWatcherEnabled !== true || !cfg.pcToken || !cfg.deviceId || !cfg.e2eeKey) {
     cleanupLockFiles();
     process.exit(0);
     return;
@@ -817,21 +845,34 @@ async function runWatcherDaemon() {
   let cachedSnapshot = null;
 
   const keepAwakeCtrl = keepAwakeLib.createKeepAwakeController({
-    parentPid: process.pid
+    parentPid: process.pid,
+    onStateChange: (kaSt) => {
+      updateWatcherState({
+        keepAwakePid: Number((kaSt && kaSt.pid) || 0),
+        keepAwakeActive: Boolean(kaSt && kaSt.active),
+        keepAwakePauseReason: String((kaSt && kaSt.pauseReason) || '')
+      });
+    }
   });
 
   const syncKeepAwake = () => {
     if (shuttingDown || process.env.ART_DISABLE_KEEP_AWAKE === '1') {
       keepAwakeCtrl.stop();
+      updateWatcherState({ keepAwakePid: 0, keepAwakeActive: false });
       return;
     }
     const latestCfg = readJsonSafe(path.join(cfgDir, 'config.json')) || cfg;
-    keepAwakeCtrl.sync({
+    const kaSt = keepAwakeCtrl.sync({
       enabled: latestCfg.keepAwake !== false,
       isLeader: true,
       awayMode: true,
       taskBusy: taskBusyCount > 0,
       lastActivityAt
+    });
+    updateWatcherState({
+      keepAwakePid: typeof keepAwakeCtrl.getPid === 'function' ? keepAwakeCtrl.getPid() : Number((kaSt && kaSt.pid) || 0),
+      keepAwakeActive: Boolean(kaSt && kaSt.active),
+      keepAwakePauseReason: String((kaSt && kaSt.pauseReason) || '')
     });
   };
 
@@ -885,8 +926,10 @@ async function runWatcherDaemon() {
   process.on('SIGINT', () => { gracefulShutdown(); });
 
   let lastReloadCheckAt = Date.now();
+  let lastKeepAwakeSyncAt = Date.now();
   let reloadConfirmPending = false;
   const reloadCheckMs = Math.max(300, Number(process.env.ART_WATCHER_RELOAD_CHECK_MS) || DEFAULT_RELOAD_CHECK_MS);
+  const keepAwakeSyncMs = Math.max(500, Number(process.env.ART_WATCHER_KEEPAWAKE_SYNC_MS) || DEFAULT_KEEPAWAKE_SYNC_MS);
 
   const stopCheckInterval = setInterval(() => {
     if (shuttingDown) return;
@@ -895,15 +938,21 @@ async function runWatcherDaemon() {
       return;
     }
     const liveCfg = readJsonSafe(path.join(cfgDir, 'config.json'));
-    if (!liveCfg || liveCfg.enabled === false || liveCfg.awayWatcherEnabled === false || liveCfg.pairedKnown === false) {
+    if (!liveCfg || liveCfg.enabled === false || liveCfg.awayWatcherEnabled !== true || liveCfg.pairedKnown === false) {
       gracefulShutdown();
       return;
     }
     cfg = liveCfg;
 
     const nowCheck = Date.now();
+    // Theme D (2B-R1-2): Periodic 60s Keep-Awake sync so idle laptops on battery auto-release at 4h / <20%
+    if ((nowCheck - lastKeepAwakeSyncAt) >= keepAwakeSyncMs) {
+      lastKeepAwakeSyncAt = nowCheck;
+      syncKeepAwake();
+    }
+
     if (
-      startupBundleHash &&
+      startupReloadSignature &&
       !reloadConfirmPending &&
       taskBusyCount === 0 &&
       !drainingTasks &&
@@ -911,14 +960,14 @@ async function runWatcherDaemon() {
       (nowCheck - lastReloadCheckAt) >= reloadCheckMs
     ) {
       lastReloadCheckAt = nowCheck;
-      const curHash = computeRuntimeBundleHash(__dirname);
-      if (curHash && curHash !== startupBundleHash) {
+      const curSig = computeRuntimeReloadSignature(__dirname, cfgDir);
+      if (curSig && curSig !== startupReloadSignature) {
         reloadConfirmPending = true;
         setTimeout(() => {
           reloadConfirmPending = false;
           if (shuttingDown || taskBusyCount > 0 || drainingTasks || drainingPrompts) return;
-          const settledHash = computeRuntimeBundleHash(__dirname);
-          if (settledHash && settledHash !== startupBundleHash) {
+          const settledSig = computeRuntimeReloadSignature(__dirname, cfgDir);
+          if (settledSig && settledSig !== startupReloadSignature) {
             hotReloadAndRespawn();
           }
         }, 180);
@@ -1037,6 +1086,28 @@ async function runWatcherDaemon() {
     }
   }
 
+  async function sendWatcherAck(ids) {
+    const cleanIds = Array.isArray(ids)
+      ? ids.map((n) => Number(n) || 0).filter((n) => n > 0)
+      : [];
+    const allToAck = typeof coord.recordPendingAcks === 'function'
+      ? coord.recordPendingAcks(cfgDir, cleanIds)
+      : cleanIds;
+    if (!allToAck || allToAck.length === 0) return false;
+    const ackRes = await httpJsonRequest(
+      'POST',
+      `${relayUrl}/v2/pc/ack`,
+      baseHeaders(),
+      { ids: allToAck },
+      3000
+    );
+    if (ackRes && ackRes.ok && typeof coord.clearPendingAcks === 'function') {
+      coord.clearPendingAcks(cfgDir, allToAck);
+      return true;
+    }
+    return Boolean(ackRes && ackRes.ok);
+  }
+
   let drainingTasks = false;
   async function drainAgentTaskLane(opts = {}) {
     if (shuttingDown || drainingTasks) return;
@@ -1049,13 +1120,22 @@ async function runWatcherDaemon() {
       }
       if (coord.isClassicIdeOpen(cfgDir)) return;
       while (!shuttingDown && !coord.isClassicIdeOpen(cfgDir)) {
+        const piggyAckIds = typeof coord.readPendingAcks === 'function' ? coord.readPendingAcks(cfgDir) : [];
         const deqRes = await httpJsonRequest(
           'POST',
           `${relayUrl}/v2/pc/dequeue-agent-task`,
           baseHeaders(),
-          { cap: 'ws-route' },
+          {
+            cap: 'ws-route',
+            claimedEnv: 'away_watcher',
+            lease: true,
+            ackIds: piggyAckIds.length > 0 ? piggyAckIds : undefined
+          },
           4500
         );
+        if (deqRes && deqRes.ok && piggyAckIds.length > 0 && typeof coord.clearPendingAcks === 'function') {
+          coord.clearPendingAcks(cfgDir, piggyAckIds);
+        }
         if (!deqRes.ok || !deqRes.data || !deqRes.data.dequeued) break;
 
         lastActivityAt = Date.now();
@@ -1065,9 +1145,17 @@ async function runWatcherDaemon() {
         const deq = deqRes.data;
         const queueId = Number(deq.queueId) || 0;
         try {
+          // Step 1: Check phone-inbox.jsonl by queueId FIRST (2A-7)
+          if (queueId > 0 && typeof phoneInbox.hasClaimedQueueId === 'function' && phoneInbox.hasClaimedQueueId(cfgDir, queueId)) {
+            await sendWatcherAck([queueId]);
+            continue;
+          }
+
+          // Step 2: Decrypt & validate replay window WITHOUT advancing window on disk yet ({ commit: false })
           let plain = null;
+          let commitReplay = null;
           try {
-            plain = await coord.decryptWithLockedRunnerReplay(
+            const decOut = await coord.decryptWithLockedRunnerReplay(
               cfgDir,
               e2ee,
               cfg.e2eeKey,
@@ -1075,33 +1163,81 @@ async function runWatcherDaemon() {
               {
                 deviceId: cfg.deviceId,
                 expectedDirection: 'phone2pc',
-                expectedSenderId: deq.phoneId || deq.senderId || undefined
+                expectedSenderId: deq.phoneId || deq.senderId || undefined,
+                commit: false
               }
             );
+            plain = decOut && decOut.plain !== undefined ? decOut.plain : decOut;
+            commitReplay = decOut && typeof decOut.commitReplay === 'function' ? decOut.commitReplay : null;
           } catch (decErr) {
+            if (coord && typeof coord.isTransientLockError === 'function' && coord.isTransientLockError(decErr)) {
+              // Phase A #2: transient replay-lock contention -> abort without decryptError, error card, or ack!
+              break;
+            }
+            const isReplay = Boolean(
+              decErr && (decErr.code === 'REPLAY_DETECTED' || /Replay blocked/i.test(String(decErr.message || '')))
+            );
+            // Fix 2B-R1-4: REPLAY_DETECTED when queueId is not in phone-inbox.jsonl -> record replay_skipped, ack, NO false error card!
+            if (isReplay) {
+              const skipNow = Date.now();
+              if (queueId > 0) {
+                try {
+                  phoneInbox.appendClaimedItems(
+                    cfgDir,
+                    [{
+                      queueId,
+                      sentAt: Number(deq.createdAt) || skipNow,
+                      claimedAt: skipNow,
+                      text: '',
+                      decryptError: false,
+                      alreadyExecutedInBackground: true,
+                      bgStatus: 'replay_skipped'
+                    }],
+                    {
+                      claimedEnv: 'away_watcher',
+                      alreadyExecutedInBackground: true,
+                      bgStatus: 'replay_skipped'
+                    }
+                  );
+                } catch (lockErr) {
+                  if (lockErr && lockErr.code === 'LOCK_TIMEOUT') continue;
+                }
+              }
+              await sendWatcherAck(queueId > 0 ? [queueId] : []);
+              continue;
+            }
+
             const failedNow = Date.now();
             if (queueId > 0) {
-              phoneInbox.appendClaimedItems(
-                cfgDir,
-                [{
-                  queueId,
-                  sentAt: Number(deq.createdAt) || failedNow,
-                  claimedAt: failedNow,
-                  failedAt: failedNow,
-                  lane: 'agent_task',
-                  text: '',
-                  decryptError: true,
-                  senderId: String(deq.phoneId || deq.senderId || ''),
-                  rawEnvelope: deq.envelope,
-                  alreadyExecutedInBackground: true,
-                  bgStatus: 'error'
-                }],
-                {
-                  claimedEnv: 'away_watcher',
-                  alreadyExecutedInBackground: true,
-                  bgStatus: 'error'
+              try {
+                phoneInbox.appendClaimedItems(
+                  cfgDir,
+                  [{
+                    queueId,
+                    sentAt: Number(deq.createdAt) || failedNow,
+                    claimedAt: failedNow,
+                    failedAt: failedNow,
+                    lane: 'agent_task',
+                    text: '',
+                    decryptError: true,
+                    senderId: String(deq.phoneId || deq.senderId || ''),
+                    rawEnvelope: deq.envelope,
+                    alreadyExecutedInBackground: true,
+                    bgStatus: 'error'
+                  }],
+                  {
+                    claimedEnv: 'away_watcher',
+                    alreadyExecutedInBackground: true,
+                    bgStatus: 'error'
+                  }
+                );
+              } catch (lockErr) {
+                if (lockErr && lockErr.code === 'LOCK_TIMEOUT') {
+                  // Do NOT ack when journal lock timed out; 60s lease will re-deliver safely
+                  continue;
                 }
-              );
+              }
+              await sendWatcherAck([queueId]);
             } else {
               try {
                 fs.mkdirSync(cfgDir, { recursive: true });
@@ -1138,6 +1274,8 @@ async function runWatcherDaemon() {
           }
 
           if (deq.taskKind === 'open_product' || (plain && (plain.taskKind === 'open_product' || plain.kind === 'open_product'))) {
+            if (commitReplay) commitReplay();
+            if (queueId > 0) await sendWatcherAck([queueId]);
             const rawKey = String((plain && (plain.productKey || plain.productId)) || '').trim().toLowerCase();
             const targetEntry = Object.prototype.hasOwnProperty.call(ALLOWED_FAMILY_PRODUCTS, rawKey)
               ? ALLOWED_FAMILY_PRODUCTS[rawKey]
@@ -1163,25 +1301,44 @@ async function runWatcherDaemon() {
             ? plain.taskKind
             : 'prompt';
 
+          // Step 3: Write to phone-inbox.jsonl under exclusive lock (Section 6 H6: decryptError is false because decryption succeeded!)
           if (queueId > 0 && taskKind !== 'cross_check') {
-            phoneInbox.appendClaimedItems(
-              cfgDir,
-              [{
-                queueId,
-                sentAt: Number(deq.createdAt) || Date.now(),
-                claimedAt: Date.now(),
-                text: promptText,
-                decryptError: !promptText,
-                alreadyExecutedInBackground: true,
-                bgStatus: 'running'
-              }],
-              {
-                claimedEnv: 'away_watcher',
-                alreadyExecutedInBackground: true,
-                bgStatus: 'running'
+            try {
+              phoneInbox.appendClaimedItems(
+                cfgDir,
+                [{
+                  queueId,
+                  sentAt: Number(deq.createdAt) || Date.now(),
+                  claimedAt: Date.now(),
+                  text: promptText,
+                  decryptError: false,
+                  alreadyExecutedInBackground: true,
+                  bgStatus: 'running'
+                }],
+                {
+                  claimedEnv: 'away_watcher',
+                  alreadyExecutedInBackground: true,
+                  bgStatus: 'running'
+                }
+              );
+            } catch (lockErr) {
+              if (lockErr && lockErr.code === 'LOCK_TIMEOUT') {
+                // Strict contract: abort WITHOUT commitReplay() and WITHOUT ack!
+                continue;
               }
-            );
+              throw lockErr;
+            }
           }
+
+          // Step 4: Commit 256-packet replay window (including for cross_check!)
+          if (commitReplay) commitReplay();
+
+          // Step 5: Send ack to cloud (including for cross_check!)
+          if (queueId > 0) {
+            await sendWatcherAck([queueId]);
+          }
+
+          // Step 6: Execute agent task
 
           const snap = cachedSnapshot || (await refreshAndPublishAgentsState());
           const wsEntry = resolveWorkspaceForBackgroundTask(cfgDir, plain);
@@ -1325,13 +1482,22 @@ async function runWatcherDaemon() {
       if (coord.isClassicIdeOpen(cfgDir)) return;
 
       while (!shuttingDown && !coord.isClassicIdeOpen(cfgDir)) {
+        const piggyAckIds = typeof coord.readPendingAcks === 'function' ? coord.readPendingAcks(cfgDir) : [];
         const deqRes = await httpJsonRequest(
           'POST',
           `${relayUrl}/v2/pc/dequeue-prompt`,
           baseHeaders(),
-          { maxItems: 1, claimedEnv: 'away_watcher' },
+          {
+            maxItems: 1,
+            claimedEnv: 'away_watcher',
+            lease: true,
+            ackIds: piggyAckIds.length > 0 ? piggyAckIds : undefined
+          },
           4500
         );
+        if (deqRes && deqRes.ok && piggyAckIds.length > 0 && typeof coord.clearPendingAcks === 'function') {
+          coord.clearPendingAcks(cfgDir, piggyAckIds);
+        }
         if (!deqRes.ok || !deqRes.data || !deqRes.data.dequeued) break;
 
         const items = Array.isArray(deqRes.data.items) && deqRes.data.items.length > 0
@@ -1344,12 +1510,20 @@ async function runWatcherDaemon() {
           syncKeepAwake();
           const queueId = Number(item.queueId) || 0;
           try {
+            // Step 1: Check phone-inbox.jsonl by queueId FIRST (2A-7)
+            if (queueId > 0 && typeof phoneInbox.hasClaimedQueueId === 'function' && phoneInbox.hasClaimedQueueId(cfgDir, queueId)) {
+              await sendWatcherAck([queueId]);
+              continue;
+            }
+
+            // Step 2: Decrypt & check replay window WITHOUT committing yet ({ commit: false })
             let promptText = '';
             let plain = null;
+            let commitReplay = null;
             let decryptError = false;
             let replayBlocked = false;
             try {
-              plain = await coord.decryptWithLockedRunnerReplay(
+              const decOut = await coord.decryptWithLockedRunnerReplay(
                 cfgDir,
                 e2ee,
                 cfg.e2eeKey,
@@ -1357,9 +1531,12 @@ async function runWatcherDaemon() {
                 {
                   deviceId: cfg.deviceId,
                   expectedDirection: 'phone2pc',
-                  expectedSenderId: item.senderId || item.phoneId || undefined
+                  expectedSenderId: item.senderId || item.phoneId || undefined,
+                  commit: false
                 }
               );
+              plain = decOut && decOut.plain !== undefined ? decOut.plain : decOut;
+              commitReplay = decOut && typeof decOut.commitReplay === 'function' ? decOut.commitReplay : null;
               const rawTxt = plain
                 ? ((plain.action === 'continue' && typeof plain.text === 'string')
                     ? plain.text
@@ -1368,36 +1545,83 @@ async function runWatcherDaemon() {
               promptText = rawTxt ? rawTxt.trim() : '';
               if (!promptText) decryptError = true;
             } catch (decErr) {
-              decryptError = true;
+              if (coord && typeof coord.isTransientLockError === 'function' && coord.isTransientLockError(decErr)) {
+                // Phase A #2: transient replay-lock contention -> abort without decryptError, error card, or ack!
+                continue;
+              }
               if (decErr && (decErr.code === 'REPLAY_DETECTED' || /Replay blocked/i.test(String(decErr.message || '')))) {
                 replayBlocked = true;
+              } else {
+                decryptError = true;
               }
             }
 
+            // Fix 2B-R1-4: REPLAY_DETECTED when queueId is not in phone-inbox.jsonl -> record replay_skipped, ack, NO error card!
             if (replayBlocked) {
+              const skipNow = Date.now();
+              if (queueId > 0) {
+                try {
+                  phoneInbox.appendClaimedItems(
+                    cfgDir,
+                    [{
+                      queueId,
+                      sentAt: Number(item.createdAt) || skipNow,
+                      claimedAt: skipNow,
+                      text: '',
+                      decryptError: false,
+                      alreadyExecutedInBackground: true,
+                      bgStatus: 'replay_skipped'
+                    }],
+                    {
+                      claimedEnv: 'away_watcher',
+                      alreadyExecutedInBackground: true,
+                      bgStatus: 'replay_skipped'
+                    }
+                  );
+                } catch (lockErr) {
+                  if (lockErr && lockErr.code === 'LOCK_TIMEOUT') continue;
+                }
+                await sendWatcherAck([queueId]);
+              }
               continue;
             }
 
-            // Record in phone-inbox.jsonl IMMEDIATELY after dequeue (Section 4 Fix #4)
-            phoneInbox.appendClaimedItems(
-              cfgDir,
-              [{
-                queueId,
-                sentAt: Number(item.createdAt) || Date.now(),
-                claimedAt: Date.now(),
-                text: promptText,
-                decryptError,
-                senderId: item.senderId || item.phoneId || '',
-                rawEnvelope: decryptError ? item.envelope : undefined,
-                alreadyExecutedInBackground: true,
-                bgStatus: decryptError ? 'error' : 'running'
-              }],
-              {
-                claimedEnv: 'away_watcher',
-                alreadyExecutedInBackground: true,
-                bgStatus: decryptError ? 'error' : 'running'
+            // Step 3: Write to phone-inbox.jsonl under exclusive lock
+            try {
+              phoneInbox.appendClaimedItems(
+                cfgDir,
+                [{
+                  queueId,
+                  sentAt: Number(item.createdAt) || Date.now(),
+                  claimedAt: Date.now(),
+                  text: promptText,
+                  decryptError,
+                  senderId: item.senderId || item.phoneId || '',
+                  rawEnvelope: decryptError ? item.envelope : undefined,
+                  alreadyExecutedInBackground: true,
+                  bgStatus: decryptError ? 'error' : 'running'
+                }],
+                {
+                  claimedEnv: 'away_watcher',
+                  alreadyExecutedInBackground: true,
+                  bgStatus: decryptError ? 'error' : 'running'
+                }
+              );
+            } catch (lockErr) {
+              if (lockErr && lockErr.code === 'LOCK_TIMEOUT') {
+                // Strict contract: abort WITHOUT commitReplay() and WITHOUT ack!
+                continue;
               }
-            );
+              throw lockErr;
+            }
+
+            // Step 4: Commit 256-packet sliding replay window
+            if (commitReplay) commitReplay();
+
+            // Step 5: Send ack to cloud
+            if (queueId > 0) {
+              await sendWatcherAck([queueId]);
+            }
 
             if (decryptError || !promptText) {
               await postWatcherRunnerCard({
@@ -1603,10 +1827,13 @@ if (require.main === module) {
 }
 
 module.exports = {
+  HOOK_VERSION,
+  HOOK_BUILD,
   ALLOWED_FAMILY_PRODUCTS,
   getOsBootEpochMs,
   isWatcherLockFreshForCurrentBoot,
   computeRuntimeBundleHash,
+  computeRuntimeReloadSignature,
   buildMaskedWsFrame,
   connectWatcherWebSocket,
   resolveWorkspaceForBackgroundTask,
