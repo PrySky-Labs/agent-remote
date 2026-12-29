@@ -11,13 +11,15 @@ const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 
-const HOOK_VERSION = '2.1.1';
-const HOOK_BUILD = 2101;
+const HOOK_VERSION = '2.1.2';
+const HOOK_BUILD = 2102;
 const REACTIVATION_FILENAME = 'reactivation-state.json';
 const REACTIVATION_LOCK_FILENAME = 'reactivation-state.lock';
 const MAX_REACTIVATION_CYCLES = 3;
 const REACTIVATION_CYCLE_MS = 30 * 86400000;
 const AUTO_COLLAPSE_SNOOZE_MS = 24 * 3600000;
+const AUTO_COLLAPSE_REPEAT_SNOOZE_MS = 7 * 86400000;
+const PENDING_OFFER_TTL_MS = 60 * 1000;
 const SILENT_PAIRED_WAIT_MS = 7 * 86400000;
 const HOOK_FIRST_CYCLE_MIN_MS = 3 * 86400000;
 const HOOK_SESSION_GAP_MS = 2 * 3600000;
@@ -51,6 +53,8 @@ function createDefaultReactivationState() {
     disabledForever: false,
     firstMobileCommandAt: 0,
     pairedSinceAt: 0,
+    firstSeenAt: 0,
+    pendingOfferAt: 0,
     lastShownAt: 0,
     lastShownEnv: '',
     hookSessionsCount: 0,
@@ -73,6 +77,8 @@ function normalizeReactivationState(raw) {
     disabledForever: raw.disabledForever === true,
     firstMobileCommandAt: Math.max(0, Number(raw.firstMobileCommandAt) || 0),
     pairedSinceAt: Math.max(0, Number(raw.pairedSinceAt) || 0),
+    firstSeenAt: Math.max(0, Number(raw.firstSeenAt) || 0),
+    pendingOfferAt: Math.max(0, Number(raw.pendingOfferAt) || 0),
     lastShownAt: Math.max(0, Number(raw.lastShownAt) || 0),
     lastShownEnv: String(raw.lastShownEnv || '').slice(0, 40),
     hookSessionsCount: Math.max(0, Math.floor(Number(raw.hookSessionsCount) || 0)),
@@ -353,17 +359,37 @@ function ensurePairedSince(configDir, isPaired, now = Date.now()) {
   }
 }
 
+function ensureFirstSeen(configDir, now = Date.now()) {
+  try {
+    if (!configDir) return null;
+    const cur = readReactivationState(configDir);
+    if (cur.readError || cur.firstSeenAt > 0) return cur;
+    const ts = Number(now) > 0 ? Number(now) : Date.now();
+    const firstTs = cur.lastHookSessionAt > 0 ? Math.min(cur.lastHookSessionAt, ts) : ts;
+    return writeReactivationState(configDir, { firstSeenAt: firstTs });
+  } catch (_) {
+    return null;
+  }
+}
+
 function recordHookDesktopSession(configDir, now = Date.now()) {
   try {
     if (!configDir) return createDefaultReactivationState();
     const cur = readReactivationState(configDir);
-    if (cur.disabledForever || cur.firstMobileCommandAt > 0) return cur;
+    if (cur.readError || cur.disabledForever || cur.firstMobileCommandAt > 0) return cur;
     const ts = Number(now) > 0 ? Number(now) : Date.now();
+    const firstTs = cur.firstSeenAt > 0
+      ? cur.firstSeenAt
+      : (cur.lastHookSessionAt > 0 ? Math.min(cur.lastHookSessionAt, ts) : ts);
     if (cur.lastHookSessionAt <= 0 || (ts - cur.lastHookSessionAt) >= HOOK_SESSION_GAP_MS) {
       return writeReactivationState(configDir, {
+        firstSeenAt: firstTs,
         hookSessionsCount: Math.min(50, cur.hookSessionsCount + 1),
         lastHookSessionAt: ts
       });
+    }
+    if (cur.firstSeenAt <= 0) {
+      return writeReactivationState(configDir, { firstSeenAt: firstTs });
     }
     return cur;
   } catch (_) {
@@ -372,24 +398,35 @@ function recordHookDesktopSession(configDir, now = Date.now()) {
 }
 
 function computeOutcomePatch(cur, choiceKind, ts, cleanEnv) {
-  if (choiceKind === 'auto_collapse') {
+  if (choiceKind === 'auto_collapse' || choiceKind === 'hook_shown') {
     const prevCollapses = Math.max(0, Math.floor(Number(cur.autoCollapseCount) || 0));
-    if (prevCollapses >= 1) {
-      // 2nd consecutive dismissal/auto-collapse in the same cycle counts as "Not Now" (+30d)
-      const nextCount = cur.cycleCount + 1;
+    if (prevCollapses === 0) {
       return {
-        cycleCount: nextCount,
-        nextEligibleAt: ts + REACTIVATION_CYCLE_MS,
-        autoCollapseSnoozeUntil: 0,
-        autoCollapseCount: 0,
-        disabledForever: nextCount >= MAX_REACTIVATION_CYCLES ? true : cur.disabledForever,
+        autoCollapseCount: 1,
+        autoCollapseSnoozeUntil: ts + AUTO_COLLAPSE_SNOOZE_MS,
+        pendingOfferAt: 0,
         lastShownAt: ts,
         lastShownEnv: cleanEnv
       };
     }
+    if (prevCollapses === 1) {
+      return {
+        autoCollapseCount: 2,
+        autoCollapseSnoozeUntil: ts + AUTO_COLLAPSE_REPEAT_SNOOZE_MS,
+        pendingOfferAt: 0,
+        lastShownAt: ts,
+        lastShownEnv: cleanEnv
+      };
+    }
+    // 3rd consecutive unseen dismissal/hook show in the same cycle consumes 1 monthly cycle (+30d)
+    const nextCount = cur.cycleCount + 1;
     return {
-      autoCollapseCount: prevCollapses + 1,
-      autoCollapseSnoozeUntil: ts + AUTO_COLLAPSE_SNOOZE_MS,
+      cycleCount: nextCount,
+      nextEligibleAt: ts + REACTIVATION_CYCLE_MS,
+      autoCollapseSnoozeUntil: 0,
+      autoCollapseCount: 0,
+      disabledForever: nextCount >= MAX_REACTIVATION_CYCLES ? true : cur.disabledForever,
+      pendingOfferAt: 0,
       lastShownAt: ts,
       lastShownEnv: cleanEnv
     };
@@ -399,22 +436,12 @@ function computeOutcomePatch(cur, choiceKind, ts, cleanEnv) {
       disabledForever: true,
       autoCollapseSnoozeUntil: 0,
       autoCollapseCount: 0,
+      pendingOfferAt: 0,
       lastShownAt: ts,
       lastShownEnv: cleanEnv
     };
   }
-  if (choiceKind === 'try') {
-    const nextCount = cur.cycleCount + 1;
-    return {
-      cycleCount: nextCount,
-      nextEligibleAt: ts + REACTIVATION_CYCLE_MS,
-      autoCollapseSnoozeUntil: 0,
-      autoCollapseCount: 0,
-      lastShownAt: ts,
-      lastShownEnv: cleanEnv
-    };
-  }
-  // 'remind_month' or 'hook_shown'
+  // Explicit 'try' ([Try It]) or 'remind_month' ([Not Now]): consumes 1 monthly cycle (+30d)
   const nextCount = cur.cycleCount + 1;
   return {
     cycleCount: nextCount,
@@ -422,6 +449,7 @@ function computeOutcomePatch(cur, choiceKind, ts, cleanEnv) {
     autoCollapseSnoozeUntil: 0,
     autoCollapseCount: 0,
     disabledForever: nextCount >= MAX_REACTIVATION_CYCLES ? true : cur.disabledForever,
+    pendingOfferAt: 0,
     lastShownAt: ts,
     lastShownEnv: cleanEnv
   };
@@ -464,6 +492,10 @@ function evaluateAndConsumeHookReactivation(configDir, opts = {}) {
       if (ledger.nextEligibleAt > now || ledger.autoCollapseSnoozeUntil > now) {
         return { show: false, kind: '' };
       }
+      const pendingAt = Number(ledger.pendingOfferAt || 0);
+      if (pendingAt > 0 && (now - pendingAt) >= 0 && (now - pendingAt) < PENDING_OFFER_TTL_MS) {
+        return { show: false, kind: '' };
+      }
       const lastShown = Number(ledger.lastShownAt || 0);
       if (lastShown > 0 && (now - lastShown) >= 0 && (now - lastShown) < 24 * 3600 * 1000) {
         return { show: false, kind: '' };
@@ -483,16 +515,30 @@ function evaluateAndConsumeHookReactivation(configDir, opts = {}) {
         return { show: false, kind: '' };
       }
 
-      const coldPairHintShownAt = Math.max(0, Number(opts.coldPairHintShownAt) || 0);
-      if (coldPairHintShownAt <= 0) {
-        return { show: false, kind: '' };
-      }
-      const sinceColdHintMs = now - coldPairHintShownAt;
       const sessionRecords = Math.max(
         ledger.hookSessionsCount,
         Math.max(0, Number(opts.extraSessionCount) || 0)
       );
+      let coldPairHintShownAt = Math.max(0, Number(opts.coldPairHintShownAt) || 0);
+      let backfilledColdPairHintShownAt = 0;
+      if (coldPairHintShownAt <= 0) {
+        const effectiveFirstSeen = ledger.firstSeenAt > 0
+          ? ledger.firstSeenAt
+          : (ledger.lastHookSessionAt > 0 ? ledger.lastHookSessionAt : 0);
+        if (
+          effectiveFirstSeen > 0 &&
+          (now - effectiveFirstSeen) >= IDE_ALIVE_SUPPRESS_HOOK_MS &&
+          sessionRecords >= 3
+        ) {
+          coldPairHintShownAt = effectiveFirstSeen;
+          backfilledColdPairHintShownAt = effectiveFirstSeen;
+        } else {
+          return { show: false, kind: '' };
+        }
+      }
+      const sinceColdHintMs = now - coldPairHintShownAt;
       const eligibleUnpaired =
+        backfilledColdPairHintShownAt > 0 ||
         sinceColdHintMs >= REACTIVATION_CYCLE_MS ||
         (ledger.cycleCount === 0 && sinceColdHintMs >= HOOK_FIRST_CYCLE_MIN_MS && sessionRecords >= 3);
 
@@ -500,11 +546,17 @@ function evaluateAndConsumeHookReactivation(configDir, opts = {}) {
         return { show: false, kind: '' };
       }
 
-      const wr = writeReactivationStateUnlocked(configDir, (cur) =>
-        computeOutcomePatch(cur, 'hook_shown', now, envName)
-      );
+      const wr = writeReactivationStateUnlocked(configDir, (cur) => {
+        const patch = computeOutcomePatch(cur, 'hook_shown', now, envName);
+        if (backfilledColdPairHintShownAt > 0 && cur.firstSeenAt <= 0) {
+          patch.firstSeenAt = backfilledColdPairHintShownAt;
+        }
+        return patch;
+      });
       if (!wr || wr.readError || wr.writeError) return { show: false, kind: '' };
-      return { show: true, kind: 'unpaired' };
+      return backfilledColdPairHintShownAt > 0
+        ? { show: true, kind: 'unpaired', backfilledColdPairHintShownAt }
+        : { show: true, kind: 'unpaired' };
     }, opts);
   } catch (_) {
     return { show: false, kind: '' };
@@ -519,6 +571,8 @@ module.exports = {
   MAX_REACTIVATION_CYCLES,
   REACTIVATION_CYCLE_MS,
   AUTO_COLLAPSE_SNOOZE_MS,
+  AUTO_COLLAPSE_REPEAT_SNOOZE_MS,
+  PENDING_OFFER_TTL_MS,
   SILENT_PAIRED_WAIT_MS,
   HOOK_FIRST_CYCLE_MIN_MS,
   HOOK_SESSION_GAP_MS,
@@ -530,7 +584,9 @@ module.exports = {
   withReactivationLock,
   markFirstMobileCommand,
   ensurePairedSince,
+  ensureFirstSeen,
   recordHookDesktopSession,
+  computeOutcomePatch,
   applyReactivationOutcome,
   isIdeAliveWithin,
   evaluateAndConsumeHookReactivation

@@ -68,8 +68,8 @@ try {
   HOOK_I18N = {};
 }
 
-const HOOK_VERSION = '2.1.1';
-const HOOK_BUILD = 2101;
+const HOOK_VERSION = '2.1.2';
+const HOOK_BUILD = 2102;
 const DEFAULT_RELAY_URL = 'https://remote.prysky.com';
 const PING_INTERVAL_MS = 50 * 1000;
 const HOOK_MANIFEST_CHECK_MS = 6 * 60 * 60 * 1000;

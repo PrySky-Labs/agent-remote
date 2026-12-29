@@ -11,8 +11,8 @@ const phoneInbox = require('./phone-inbox');
 const recentWorkspaces = require('./recent-workspaces');
 const reactivationLedger = require('./reactivation-ledger');
 
-const HOOK_VERSION = '2.1.1';
-const HOOK_BUILD = 2101;
+const HOOK_VERSION = '2.1.2';
+const HOOK_BUILD = 2102;
 
 let coord = null;
 for (const cand of ['./multi-window-coord', '../lib/multi-window-coord', '../extension/lib/multi-window-coord']) {
@@ -1505,9 +1505,9 @@ const PUSH_PAGER_STRINGS = Object.assign(
 );
 
 const REACTIVATION_EN = {
-  coldPairHint: 'Coding from Phone (PrySky): run `agent-remote pair` in terminal to connect your phone via QR in 5 seconds.',
-  monthlyUnpaired: 'PrySky Agent: you installed Coding from Phone, yet have not tried controlling your agent from your phone. Run `agent-remote pair` anytime.',
-  monthlySilentPaired: 'PrySky Agent: your phone is connected, yet you have not sent any mobile commands on the go. Try sending a voice task from your phone!'
+  coldPairHint: '\ud83d\udcf1 Agent Remote: get step alerts on your phone and reply by voice. Ask your agent to run {pairCmd} (or click Agent Remote (QR) in the IDE status bar) \u2014 15s QR.',
+  monthlyUnpaired: '\ud83d\udcf1 Agent Remote: get step alerts on your phone and reply by voice. Ask your agent to run {pairCmd} (or click Agent Remote (QR) in the IDE status bar) \u2014 15s QR.',
+  monthlySilentPaired: 'Your phone is already paired with Agent Remote. Try sending your first voice command from https://remote.prysky.com when stepping away.'
 };
 const REACTIVATION_STRINGS = Object.assign(
   {
@@ -1524,6 +1524,17 @@ const REACTIVATION_STRINGS = Object.assign(
   },
   (HOOK_I18N_BUNDLE && HOOK_I18N_BUNDLE.reactivation) || {}
 );
+
+function formatHookReactivationText(template, cfgDirOverride) {
+  const str = String(template || '');
+  if (!str) return '';
+  if (!str.includes('{pairCmd}')) return str;
+  const dir = cfgDirOverride || getConfigDir();
+  const candInCfg = path.join(dir, 'stop-hook.js');
+  const scriptPath = (fs.existsSync(candInCfg) ? candInCfg : __filename).replace(/\\/g, '/');
+  const pairCmd = `\`node "${scriptPath}" --pair\``;
+  return str.replace(/\{pairCmd\}/g, pairCmd);
+}
 
 function resolveHookLocale(cfg, fallbackLocale) {
   if (cfg && typeof cfg.uiLang === 'string') {
@@ -1707,7 +1718,7 @@ function shouldDeskChime(facts) {
 }
 
 function isBridgeOfferPending(cfg) {
-  return !(cfg && (cfg.deskChimeBridgeShown === true || cfg.pairedKnown === true));
+  return !(cfg && (cfg.reactivationDisabledForever === true || cfg.pairedKnown === true));
 }
 
 function computeStopIdleFlags({ autoReturnOn, idleSample, idleThresholdMs = PC_IDLE_STANDBY_MS } = {}) {
@@ -1735,32 +1746,55 @@ function shouldCountDeskBridgeTurn(facts) {
 function readDeskChimeCounter(cfgDir = getConfigDir()) {
   try {
     const f = path.join(cfgDir, 'desk-chime.json');
-    if (!fs.existsSync(f)) return { count: 0, lastAt: 0, lastAudibleChimeAt: 0 };
+    if (!fs.existsSync(f)) return { count: 0, lastAt: 0, lastAudibleChimeAt: 0, lastStepAlertAt: 0 };
     const parsed = JSON.parse(fs.readFileSync(f, 'utf8'));
     return {
       count: Math.max(0, Number(parsed && parsed.count) || 0),
       lastAt: Number(parsed && parsed.lastAt) || 0,
-      lastAudibleChimeAt: Number(parsed && parsed.lastAudibleChimeAt) || 0
+      lastAudibleChimeAt: Number(parsed && parsed.lastAudibleChimeAt) || 0,
+      lastStepAlertAt: Number(parsed && parsed.lastStepAlertAt) || 0
     };
   } catch (_) {
-    return { count: 0, lastAt: 0, lastAudibleChimeAt: 0 };
+    return { count: 0, lastAt: 0, lastAudibleChimeAt: 0, lastStepAlertAt: 0 };
   }
 }
 
-function incrementDeskChimeCounter(cfgDir = getConfigDir(), now = Date.now()) {
-  const prev = readDeskChimeCounter(cfgDir);
-  const next = { count: prev.count + 1, lastAt: now };
-  if (prev.lastAudibleChimeAt > 0) {
-    next.lastAudibleChimeAt = prev.lastAudibleChimeAt;
-  }
+function writeDeskChimeStateAtomic(cfgDir, next) {
   try {
     fs.mkdirSync(cfgDir, { recursive: true });
     const f = path.join(cfgDir, 'desk-chime.json');
-    const tmp = `${f}.${process.pid}.tmp`;
+    const rand = Math.random().toString(36).slice(2, 8);
+    const tmp = `${f}.${process.pid}.${rand}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify(next) + '\n', 'utf8');
     fs.renameSync(tmp, f);
   } catch (_) {}
   return next;
+}
+
+function incrementDeskChimeCounter(cfgDir = getConfigDir(), now = Date.now()) {
+  const prev = readDeskChimeCounter(cfgDir);
+  const next = {
+    count: prev.count + 1,
+    lastAt: now,
+    lastStepAlertAt: now
+  };
+  if (prev.lastAudibleChimeAt > 0) {
+    next.lastAudibleChimeAt = prev.lastAudibleChimeAt;
+  }
+  return writeDeskChimeStateAtomic(cfgDir, next);
+}
+
+function recordStepAlertDeskChime(cfgDir = getConfigDir(), now = Date.now()) {
+  const prev = readDeskChimeCounter(cfgDir);
+  const next = {
+    count: prev.count,
+    lastAt: prev.lastAt,
+    lastStepAlertAt: now
+  };
+  if (prev.lastAudibleChimeAt > 0) {
+    next.lastAudibleChimeAt = prev.lastAudibleChimeAt;
+  }
+  return writeDeskChimeStateAtomic(cfgDir, next);
 }
 
 function recordAudibleDeskChime(cfgDir = getConfigDir(), now = Date.now()) {
@@ -1770,14 +1804,10 @@ function recordAudibleDeskChime(cfgDir = getConfigDir(), now = Date.now()) {
     lastAt: prev.lastAt,
     lastAudibleChimeAt: now
   };
-  try {
-    fs.mkdirSync(cfgDir, { recursive: true });
-    const f = path.join(cfgDir, 'desk-chime.json');
-    const tmp = `${f}.${process.pid}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(next) + '\n', 'utf8');
-    fs.renameSync(tmp, f);
-  } catch (_) {}
-  return next;
+  if (prev.lastStepAlertAt > 0) {
+    next.lastStepAlertAt = prev.lastStepAlertAt;
+  }
+  return writeDeskChimeStateAtomic(cfgDir, next);
 }
 
 function launchWinDeskChimeScript(title, body, extraEnv = {}) {
@@ -2619,9 +2649,13 @@ async function runPcStartMode() {
       let extraHintLine = '';
       const hasColdHint = Boolean(cfg && Number(cfg.coldPairHintShownAt) > 0);
       const isPairedCfg = Boolean(cfg && cfg.pairedKnown);
-      if (!isPairedCfg && !hasColdHint && !isIdeExtensionAlive(nowLogical)) {
+      const hasIdeFootprint = Boolean(
+        (cfg && cfg.v2OnboardingShown === true) ||
+        fs.existsSync(path.join(cfgDir, 'ide-alive.json'))
+      );
+      if (!isPairedCfg && !hasColdHint && !hasIdeFootprint && !isIdeExtensionAlive(nowLogical)) {
         cfg = patchLocalConfig(cfgDir, { coldPairHintShownAt: nowLogical }) || { coldPairHintShownAt: nowLogical };
-        extraHintLine = rStrings.coldPairHint;
+        extraHintLine = formatHookReactivationText(rStrings.coldPairHint, cfgDir);
       } else {
         const reactRes = reactivationLedger.evaluateAndConsumeHookReactivation(cfgDir, {
           now: nowLogical,
@@ -2631,7 +2665,12 @@ async function runPcStartMode() {
           extraSessionCount: readDeskChimeCounter(cfgDir).count
         });
         if (reactRes && reactRes.show) {
-          extraHintLine = reactRes.kind === 'silent_paired' ? rStrings.monthlySilentPaired : rStrings.monthlyUnpaired;
+          if (reactRes.backfilledColdPairHintShownAt > 0 && !hasColdHint) {
+            cfg = patchLocalConfig(cfgDir, { coldPairHintShownAt: reactRes.backfilledColdPairHintShownAt }) ||
+              Object.assign({}, cfg, { coldPairHintShownAt: reactRes.backfilledColdPairHintShownAt });
+          }
+          const rawTpl = reactRes.kind === 'silent_paired' ? rStrings.monthlySilentPaired : rStrings.monthlyUnpaired;
+          extraHintLine = formatHookReactivationText(rawTpl, cfgDir);
         }
       }
       const coldDelivery = phoneInbox.buildDeliveryPayload({
@@ -2830,10 +2869,14 @@ async function runPcStartMode() {
         (!networkFailed && stData && stData.paired === false) ||
         (!relayUrl && !cfg.pairedKnown);
       const hasColdHint = Number(cfg.coldPairHintShownAt) > 0;
+      const hasIdeFootprint = Boolean(
+        cfg.v2OnboardingShown === true ||
+        fs.existsSync(path.join(cfgDir, 'ide-alive.json'))
+      );
 
-      if (confirmedUnpaired && !cfg.pairedKnown && !hasColdHint && !isIdeExtensionAlive(nowDelivery)) {
+      if (confirmedUnpaired && !cfg.pairedKnown && !hasColdHint && !hasIdeFootprint && !isIdeExtensionAlive(nowDelivery)) {
         cfg = patchLocalConfig(cfgDir, { coldPairHintShownAt: nowDelivery }) || Object.assign({}, cfg, { coldPairHintShownAt: nowDelivery });
-        extraUserMarkdown = rStrings.coldPairHint;
+        extraUserMarkdown = formatHookReactivationText(rStrings.coldPairHint, cfgDir);
       } else {
         const isPairedNow = Boolean(cfg.pairedKnown || (stData && stData.paired === true));
         if (isPairedNow) {
@@ -2847,9 +2890,14 @@ async function runPcStartMode() {
           extraSessionCount: readDeskChimeCounter(cfgDir).count
         });
         if (reactRes && reactRes.show) {
-          extraUserMarkdown = reactRes.kind === 'silent_paired'
+          if (reactRes.backfilledColdPairHintShownAt > 0 && !hasColdHint) {
+            cfg = patchLocalConfig(cfgDir, { coldPairHintShownAt: reactRes.backfilledColdPairHintShownAt }) ||
+              Object.assign({}, cfg, { coldPairHintShownAt: reactRes.backfilledColdPairHintShownAt });
+          }
+          const rawTpl = reactRes.kind === 'silent_paired'
             ? rStrings.monthlySilentPaired
             : rStrings.monthlyUnpaired;
+          extraUserMarkdown = formatHookReactivationText(rawTpl, cfgDir);
         }
       }
     }
@@ -2886,8 +2934,784 @@ async function runPcStartMode() {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Standalone zero-dependency `--pair [--print-url]` mode for Antigravity 2.42+ and CLI
+// Keeps managed runtime file count strictly at 16.
+// ---------------------------------------------------------------------------
+const CLI_PAIR_TTL_DEFAULT_MS = 10 * 60 * 1000;
+let qrGfExp = null;
+let qrGfLog = null;
+
+const QR_VERSIONS_L = [
+  null,
+  { totalData: 19, ecPerBlock: 7, b1: 1, d1: 19, b2: 0, d2: 0, align: [] },
+  { totalData: 34, ecPerBlock: 10, b1: 1, d1: 34, b2: 0, d2: 0, align: [6, 18] },
+  { totalData: 55, ecPerBlock: 15, b1: 1, d1: 55, b2: 0, d2: 0, align: [6, 22] },
+  { totalData: 80, ecPerBlock: 20, b1: 1, d1: 80, b2: 0, d2: 0, align: [6, 26] },
+  { totalData: 108, ecPerBlock: 26, b1: 1, d1: 108, b2: 0, d2: 0, align: [6, 30] },
+  { totalData: 136, ecPerBlock: 18, b1: 2, d1: 68, b2: 0, d2: 0, align: [6, 34] },
+  { totalData: 156, ecPerBlock: 20, b1: 2, d1: 78, b2: 0, d2: 0, align: [6, 22, 38] },
+  { totalData: 194, ecPerBlock: 24, b1: 2, d1: 97, b2: 0, d2: 0, align: [6, 24, 42] },
+  { totalData: 232, ecPerBlock: 30, b1: 2, d1: 116, b2: 0, d2: 0, align: [6, 26, 46] },
+  { totalData: 274, ecPerBlock: 18, b1: 2, d1: 68, b2: 2, d2: 69, align: [6, 28, 50] }
+];
+
+function ensureQrGfTables() {
+  if (qrGfExp && qrGfLog) return;
+  qrGfExp = new Uint8Array(512);
+  qrGfLog = new Uint8Array(256);
+  let x = 1;
+  for (let i = 0; i < 255; i++) {
+    qrGfExp[i] = x;
+    qrGfLog[x] = i;
+    x <<= 1;
+    if (x & 0x100) x ^= 0x11d;
+  }
+  for (let i = 255; i < 512; i++) qrGfExp[i] = qrGfExp[i - 255];
+}
+
+function qrGfMul(a, b) {
+  return (a === 0 || b === 0) ? 0 : qrGfExp[qrGfLog[a] + qrGfLog[b]];
+}
+
+function qrRsRemainder(data, ecLen) {
+  let poly = new Uint8Array([1]);
+  for (let i = 0; i < ecLen; i++) {
+    const next = new Uint8Array(poly.length + 1);
+    const root = qrGfExp[i];
+    for (let j = 0; j < poly.length; j++) {
+      next[j] ^= poly[j];
+      next[j + 1] ^= qrGfMul(poly[j], root);
+    }
+    poly = next;
+  }
+  const rem = new Uint8Array(ecLen);
+  for (let i = 0; i < data.length; i++) {
+    const factor = data[i] ^ rem[0];
+    rem.copyWithin(0, 1);
+    rem[ecLen - 1] = 0;
+    if (factor !== 0) {
+      for (let j = 0; j < ecLen; j++) rem[j] ^= qrGfMul(poly[j + 1], factor);
+    }
+  }
+  return rem;
+}
+
+function buildInlineQrMatrix(text) {
+  ensureQrGfTables();
+  const bytes = Buffer.from(String(text), 'utf8');
+  let ver = 1;
+  while (ver <= 10) {
+    const ccBits = ver <= 9 ? 8 : 16;
+    const maxBytes = Math.floor((QR_VERSIONS_L[ver].totalData * 8 - 4 - ccBits) / 8);
+    if (bytes.length <= maxBytes) break;
+    ver++;
+  }
+  if (ver > 10) throw new Error('QR payload too long');
+  const spec = QR_VERSIONS_L[ver];
+  const bits = [];
+  const pushBits = (val, len) => {
+    for (let i = len - 1; i >= 0; i--) bits.push((val >>> i) & 1);
+  };
+  pushBits(0b0100, 4);
+  pushBits(bytes.length, ver <= 9 ? 8 : 16);
+  for (const b of bytes) pushBits(b, 8);
+  pushBits(0, Math.min(4, spec.totalData * 8 - bits.length));
+  while (bits.length % 8 !== 0) bits.push(0);
+
+  const dataWords = new Uint8Array(spec.totalData);
+  const byteLen = bits.length / 8;
+  for (let i = 0; i < byteLen; i++) {
+    let v = 0;
+    for (let b = 0; b < 8; b++) v = (v << 1) | bits[i * 8 + b];
+    dataWords[i] = v;
+  }
+  const pads = [0xec, 0x11];
+  for (let i = byteLen, p = 0; i < spec.totalData; i++, p ^= 1) dataWords[i] = pads[p];
+
+  const dataBlocks = [];
+  const ecBlocks = [];
+  let offset = 0;
+  for (let i = 0; i < spec.b1; i++) {
+    const blk = dataWords.slice(offset, offset + spec.d1);
+    offset += spec.d1;
+    dataBlocks.push(blk);
+    ecBlocks.push(qrRsRemainder(blk, spec.ecPerBlock));
+  }
+  for (let i = 0; i < spec.b2; i++) {
+    const blk = dataWords.slice(offset, offset + spec.d2);
+    offset += spec.d2;
+    dataBlocks.push(blk);
+    ecBlocks.push(qrRsRemainder(blk, spec.ecPerBlock));
+  }
+  const finalBits = [];
+  const maxD = Math.max(spec.d1, spec.d2);
+  for (let col = 0; col < maxD; col++) {
+    for (const blk of dataBlocks) {
+      if (col < blk.length) {
+        for (let b = 7; b >= 0; b--) finalBits.push((blk[col] >>> b) & 1);
+      }
+    }
+  }
+  for (let col = 0; col < spec.ecPerBlock; col++) {
+    for (const blk of ecBlocks) {
+      for (let b = 7; b >= 0; b--) finalBits.push((blk[col] >>> b) & 1);
+    }
+  }
+  if (ver >= 2 && ver <= 6) {
+    for (let i = 0; i < 7; i++) finalBits.push(0);
+  }
+
+  const size = ver * 4 + 17;
+  const mod = Array.from({ length: size }, () => new Uint8Array(size));
+  const isFunc = Array.from({ length: size }, () => new Uint8Array(size));
+  const setFunc = (r, c, dark) => {
+    if (r < 0 || r >= size || c < 0 || c >= size) return;
+    mod[r][c] = dark ? 1 : 0;
+    isFunc[r][c] = 1;
+  };
+  const drawFinder = (r0, c0) => {
+    for (let dr = -1; dr <= 7; dr++) {
+      for (let dc = -1; dc <= 7; dc++) {
+        const inOuter = dr >= 0 && dr <= 6 && dc >= 0 && dc <= 6;
+        const onBorder = dr === 0 || dr === 6 || dc === 0 || dc === 6;
+        const inInner = dr >= 2 && dr <= 4 && dc >= 2 && dc <= 4;
+        setFunc(r0 + dr, c0 + dc, inOuter && (onBorder || inInner));
+      }
+    }
+  };
+  drawFinder(0, 0);
+  drawFinder(0, size - 7);
+  drawFinder(size - 7, 0);
+  for (let i = 8; i < size - 8; i++) {
+    setFunc(6, i, i % 2 === 0);
+    setFunc(i, 6, i % 2 === 0);
+  }
+  const ac = spec.align;
+  for (let i = 0; i < ac.length; i++) {
+    for (let j = 0; j < ac.length; j++) {
+      if ((i === 0 && j === 0) || (i === 0 && j === ac.length - 1) || (i === ac.length - 1 && j === 0)) continue;
+      for (let dr = -2; dr <= 2; dr++) {
+        for (let dc = -2; dc <= 2; dc++) {
+          setFunc(ac[i] + dr, ac[j] + dc, Math.max(Math.abs(dr), Math.abs(dc)) !== 1);
+        }
+      }
+    }
+  }
+  setFunc(4 * ver + 9, 8, true);
+  for (let i = 0; i <= 8; i++) {
+    if (i !== 6) {
+      if (!isFunc[8][i]) setFunc(8, i, false);
+      if (!isFunc[i][8]) setFunc(i, 8, false);
+    }
+  }
+  for (let i = 0; i < 8; i++) {
+    if (!isFunc[8][size - 1 - i]) setFunc(8, size - 1 - i, false);
+    if (!isFunc[size - 1 - i][8]) setFunc(size - 1 - i, 8, false);
+  }
+  if (ver >= 7) {
+    let rem = ver;
+    for (let i = 0; i < 12; i++) rem = (rem << 1) ^ ((rem >>> 11) * 0x1f25);
+    const vBits = (ver << 12) | rem;
+    for (let i = 0; i < 18; i++) {
+      const bit = ((vBits >>> i) & 1) === 1;
+      const a = size - 11 + (i % 3);
+      const b = Math.floor(i / 3);
+      setFunc(a, b, bit);
+      setFunc(b, a, bit);
+    }
+  }
+  let bitIdx = 0;
+  let upward = true;
+  for (let right = size - 1; right >= 1; right -= 2) {
+    if (right === 6) right = 5;
+    for (let vert = 0; vert < size; vert++) {
+      const r = upward ? (size - 1 - vert) : vert;
+      for (let j = 0; j < 2; j++) {
+        const c = right - j;
+        if (!isFunc[r][c]) mod[r][c] = bitIdx < finalBits.length ? finalBits[bitIdx++] : 0;
+      }
+    }
+    upward = !upward;
+  }
+  for (let r = 0; r < size; r++) {
+    for (let c = 0; c < size; c++) {
+      if (!isFunc[r][c] && ((r + c) % 2) === 0) mod[r][c] ^= 1;
+    }
+  }
+  const formatData = 0b01 << 3;
+  let fRem = formatData;
+  for (let i = 0; i < 10; i++) fRem = (fRem << 1) ^ ((fRem >>> 9) * 0x537);
+  const formatBits = ((formatData << 10) | fRem) ^ 0x5412;
+  const getFmtBit = (i) => ((formatBits >>> i) & 1) === 1;
+  for (let i = 0; i <= 5; i++) mod[8][i] = getFmtBit(14 - i) ? 1 : 0;
+  mod[8][7] = getFmtBit(8) ? 1 : 0;
+  mod[8][8] = getFmtBit(7) ? 1 : 0;
+  mod[7][8] = getFmtBit(6) ? 1 : 0;
+  for (let i = 0; i <= 5; i++) mod[5 - i][8] = getFmtBit(5 - i) ? 1 : 0;
+  for (let i = 0; i < 7; i++) mod[size - 1 - i][8] = getFmtBit(14 - i) ? 1 : 0;
+  for (let i = 0; i < 8; i++) mod[8][size - 8 + i] = getFmtBit(7 - i) ? 1 : 0;
+  return { size, mod };
+}
+
+function renderInlineQrSvg(text, opts = {}) {
+  const { size, mod } = buildInlineQrMatrix(text);
+  const margin = opts.margin !== undefined ? opts.margin : 3;
+  const scale = opts.scale !== undefined ? opts.scale : 6;
+  const dark = opts.dark || '#0f172a';
+  const light = opts.light || '#ffffff';
+  const total = (size + margin * 2) * scale;
+  let d = '';
+  for (let r = 0; r < size; r++) {
+    for (let c = 0; c < size; c++) {
+      if (mod[r][c]) d += `M${(c + margin) * scale},${(r + margin) * scale}h${scale}v${scale}h-${scale}z`;
+    }
+  }
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${total}" height="${total}" viewBox="0 0 ${total} ${total}" shape-rendering="crispEdges"><rect width="100%" height="100%" fill="${light}" rx="12"/><path d="${d}" fill="${dark}"/></svg>`;
+}
+
+function renderInlineQrUnicode(text, margin = 2) {
+  const { size, mod } = buildInlineQrMatrix(text);
+  const isDark = (r, c) => (r >= 0 && r < size && c >= 0 && c < size && mod[r][c] === 1);
+  const lines = [];
+  for (let r = -margin; r < size + margin; r += 2) {
+    let line = '  ';
+    for (let c = -margin; c < size + margin; c++) {
+      const topWhite = !isDark(r, c);
+      const botWhite = (r + 1 < size + margin) ? !isDark(r + 1, c) : false;
+      if (topWhite && botWhite) line += '\u2588';
+      else if (topWhite && !botWhite) line += '\u2580';
+      else if (!topWhite && botWhite) line += '\u2584';
+      else line += ' ';
+    }
+    lines.push(line);
+  }
+  return lines.join('\n');
+}
+
+function escapeCliHtml(s) {
+  return String(s || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function openDesktopPairUrl(targetUrl) {
+  if (process.env.ART_NO_BROWSER === '1') return;
+  try {
+    if (process.platform === 'win32') {
+      spawn('cmd.exe', ['/c', 'start', '', targetUrl], { detached: true, stdio: 'ignore', windowsHide: true }).unref();
+    } else if (process.platform === 'darwin') {
+      spawn('open', [targetUrl], { detached: true, stdio: 'ignore' }).unref();
+    } else {
+      spawn('xdg-open', [targetUrl], { detached: true, stdio: 'ignore' }).unref();
+    }
+  } catch (_) {}
+}
+
+function loadHookAutostartManager() {
+  for (const cand of ['./autostart-manager', '../hooks/autostart-manager']) {
+    try {
+      return require(cand);
+    } catch (_) {}
+  }
+  return null;
+}
+
+async function runCliPairMode(args = []) {
+  const cfgDir = getConfigDir();
+  let cfg = loadConfig(cfgDir) || {};
+  const rotateKey = args.includes('--rotate-key');
+  const printUrl = args.includes('--print-url');
+  const noBrowser = args.includes('--no-browser') || process.env.ART_NO_BROWSER === '1';
+  const noWait = args.includes('--no-wait');
+  const pairTtlMs = Math.max(1000, Number(process.env.ART_PAIR_TTL_MS) || CLI_PAIR_TTL_DEFAULT_MS);
+  const isTty = process.env.ART_FORCE_TTY === '1'
+    ? true
+    : (process.env.ART_FORCE_NON_TTY === '1'
+        ? false
+        : Boolean(process.stdout && process.stdout.isTTY === true && process.stdin && process.stdin.isTTY === true));
+
+  let deviceId = cfg.deviceId || '';
+  let pcToken = cfg.pcToken || '';
+  let e2eeKey = cfg.e2eeKey || '';
+  let credsChanged = false;
+  if (!deviceId || !pcToken) {
+    deviceId = `pc_${e2ee.generateIdBase64Url(12)}`;
+    pcToken = `${deviceId}.${e2ee.generateIdBase64Url(32)}`;
+    credsChanged = true;
+  }
+  if (!e2eeKey || rotateKey) {
+    e2eeKey = e2ee.generateKeyBase64Url();
+    credsChanged = true;
+  }
+  const envRelay = resolveTrustedRelayUrl(process.env.ART_RELAY_URL || '');
+  const relayUrl = envRelay || resolveTrustedRelayUrl(cfg.relayUrl) || DEFAULT_RELAY_URL;
+  if (credsChanged || cfg.relayUrl !== relayUrl || cfg.enabled === false) {
+    cfg = patchLocalConfig(cfgDir, {
+      enabled: true,
+      hooksConsentGranted: true,
+      deviceId,
+      pcToken,
+      e2eeKey,
+      relayUrl
+    }) || Object.assign({}, cfg, { deviceId, pcToken, e2eeKey, relayUrl });
+  }
+
+  const pairSecret = e2ee.generatePairSecretBase64Url();
+  const pairSecretHash = crypto.createHash('sha256').update(pairSecret).digest('hex');
+  const rawMachine = `${os.hostname()}|${os.platform()}|${os.arch()}|${os.userInfo().username}`;
+  const machineHash = crypto.createHash('sha256').update(rawMachine).digest('hex');
+  const customLabel = String(cfg.pcLabel || '').trim();
+  const pcLabel = (customLabel || `Workstation-${machineHash.slice(0, 4)}`).slice(0, 64);
+  const ua = buildHookUserAgent(cfg, 'CLI', 'cli', 'pairsrc=hook_cli');
+  const authHeaders = {
+    'Content-Type': 'application/json',
+    'Authorization': `Bearer ${pcToken}`,
+    'User-Agent': ua
+  };
+
+  const initData = await postJsonBounded(
+    `${relayUrl}/v2/pc/pair-init`,
+    authHeaders,
+    {
+      pairSecretHash,
+      machineHash,
+      pcLabel,
+      edition: String(cfg.edition || 'intl'),
+      rotateKey
+    },
+    6000
+  );
+  if (!initData || initData.ok === false) {
+    throw new Error((initData && initData.error) || 'Unable to reach relay for QR pairing');
+  }
+
+  const qrUrl = e2ee.buildPairUrl(relayUrl, {
+    deviceId,
+    pairSecret,
+    keyBase64Url: e2eeKey
+  });
+
+  const fetchCliPcState = async () => {
+    const r = await getJsonBoundedWithStatus(
+      `${relayUrl}/v2/pc/state`,
+      { 'Authorization': `Bearer ${pcToken}`, 'User-Agent': ua },
+      4500
+    );
+    if (!r || !r.ok || !r.data) return { reachable: false };
+    return {
+      reachable: true,
+      paired: Boolean(r.data.paired),
+      phones: Array.isArray(r.data.phones) ? r.data.phones : [],
+      pendingPair: r.data.pendingPair || null
+    };
+  };
+
+  const applyCliDecision = async (phoneId, approve, bgWatcherOpt) => {
+    const dData = await postJsonBounded(
+      `${relayUrl}/v2/pc/phone-decision`,
+      authHeaders,
+      {
+        phoneId: String(phoneId || ''),
+        decision: approve ? 'approve' : 'reject'
+      },
+      5000
+    );
+    const ok = Boolean(dData && dData.ok !== false);
+    if (approve && ok) {
+      const curCfg = loadConfig(cfgDir) || {};
+      const hasExplicitConsent = typeof bgWatcherOpt === 'boolean';
+      const bgEnabled = hasExplicitConsent ? bgWatcherOpt : (curCfg.awayWatcherEnabled === true);
+      const cfgPatch = {
+        pairedKnown: true,
+        cachedPairSession: null,
+        awayWatcherEnabled: bgEnabled
+      };
+      if (hasExplicitConsent) cfgPatch.awayWatcherConsentPrompted = true;
+      patchLocalConfig(cfgDir, cfgPatch);
+      reactivationLedger.ensurePairedSince(cfgDir, true, resolveNowMs());
+      const autoMgr = loadHookAutostartManager();
+      if (autoMgr) {
+        try {
+          if (bgEnabled) {
+            autoMgr.enableAutostart({ configDir: cfgDir, paired: true, enabled: true });
+            autoMgr.ensureWatcherRunning({ configDir: cfgDir, paired: true, enabled: true });
+          } else if (hasExplicitConsent) {
+            autoMgr.disableAutostart({ configDir: cfgDir });
+          }
+        } catch (_) {}
+      }
+    }
+    return { ok };
+  };
+
+  if (printUrl && isTty && !args.includes('--browser')) {
+    process.stdout.write('\n=== Agent Remote (PrySky Labs) \u2014 15s Camera QR Pairing ===\n\n');
+    process.stdout.write(renderInlineQrUnicode(qrUrl) + '\n\n');
+    process.stdout.write(`Pairing link: ${qrUrl}\n`);
+    if (noWait) return { mode: 'tty', qrUrl };
+    process.stdout.write('\nWaiting up to 10 minutes for your phone scan (Ctrl+C to cancel)...\n');
+    const readline = require('readline');
+    const askTtyLine = (promptText, maxWaitMs) => new Promise((resolve) => {
+      const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+      let done = false;
+      let askTimer = null;
+      const finishAns = (payload) => {
+        if (done) return;
+        done = true;
+        if (askTimer) { clearTimeout(askTimer); askTimer = null; }
+        try { rl.close(); } catch (_) {}
+        try {
+          if (process.stdin && typeof process.stdin.pause === 'function') process.stdin.pause();
+          if (process.stdin && typeof process.stdin.unref === 'function') process.stdin.unref();
+        } catch (_) {}
+        resolve({
+          ans: String((payload && payload.ans) || '').trim(),
+          closed: Boolean(payload && payload.closed),
+          timedOut: Boolean(payload && payload.timedOut)
+        });
+      };
+      askTimer = setTimeout(() => finishAns({ ans: '', closed: false, timedOut: true }), Math.max(1000, Number(maxWaitMs) || 60000));
+      if (askTimer && typeof askTimer.unref === 'function') askTimer.unref();
+      rl.question(promptText, (ans) => finishAns({ ans, closed: false, timedOut: false }));
+      rl.once('close', () => finishAns({ ans: '', closed: true, timedOut: false }));
+    });
+    const deadline = Date.now() + pairTtlMs;
+    let promptedPhoneId = '';
+    while (Date.now() < deadline) {
+      const st = await fetchCliPcState();
+      if (st.reachable && st.pendingPair && st.pendingPair.phoneId && st.pendingPair.phoneId !== promptedPhoneId) {
+        promptedPhoneId = st.pendingPair.phoneId;
+        const label = st.pendingPair.userLabel || 'Mobile Device';
+        const ttyAns = await askTtyLine(
+          `\nNew phone "${label}" wants to pair. Approve? [y/N]: `,
+          Math.max(1000, deadline - Date.now())
+        );
+        if (ttyAns.timedOut) {
+          process.stdout.write('\nQR session expired after 10 minutes.\n');
+          return { mode: 'tty', outcome: 'timeout', qrUrl };
+        }
+        if (ttyAns.closed) {
+          process.stdout.write('\nPairing prompt closed without approval.\n');
+          return { mode: 'tty', outcome: 'aborted', qrUrl };
+        }
+        const approve = /^y(?:es)?$/i.test(ttyAns.ans);
+        const dRes = await applyCliDecision(promptedPhoneId, approve, undefined);
+        if (approve) {
+          if (dRes.ok) {
+            process.stdout.write('Phone approved! End-to-end encrypted link (AES-256-GCM) is active.\n');
+            return { mode: 'tty', outcome: 'approved', qrUrl };
+          }
+          process.stdout.write('Approval failed or QR session expired.\n');
+          return { mode: 'tty', outcome: 'failed', qrUrl };
+        }
+        process.stdout.write('Phone rejected.\n');
+        return { mode: 'tty', outcome: 'rejected', qrUrl };
+      }
+      await new Promise((r) => setTimeout(r, 1500));
+    }
+    process.stdout.write('\nQR session expired after 10 minutes.\n');
+    return { mode: 'tty', outcome: 'timeout', qrUrl };
+  }
+
+  // Default mode (and non-TTY `--print-url` fallback so AI agents never hang on dead stdin):
+  // Loopback 127.0.0.1 ephemeral confirmation card with SVG QR, background checkbox, and Approve / Reject.
+  const pathNonce = crypto.randomBytes(16).toString('hex');
+  const routePrefix = `/pair/${pathNonce}`;
+  const svgMarkup = renderInlineQrSvg(qrUrl, { scale: 6, margin: 3, dark: '#0f172a', light: '#ffffff' });
+  const initBgChecked = (cfg && typeof cfg.awayWatcherEnabled === 'boolean') ? cfg.awayWatcherEnabled : true;
+
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let closeTimer = null;
+    let bgPollTimer = null;
+    let observedPendingPhoneId = '';
+
+    const isObservedPhoneApproved = (st) => Boolean(
+      observedPendingPhoneId &&
+      st &&
+      st.reachable &&
+      Array.isArray(st.phones) &&
+      st.phones.some((p) => p && p.phoneId === observedPendingPhoneId)
+    );
+
+    const finishAndClose = (outcome) => {
+      if (settled) return;
+      settled = true;
+      if (closeTimer) { clearTimeout(closeTimer); closeTimer = null; }
+      if (bgPollTimer) { clearInterval(bgPollTimer); bgPollTimer = null; }
+      try {
+        srv.close();
+        if (typeof srv.closeAllConnections === 'function') {
+          srv.closeAllConnections();
+        }
+      } catch (_) {}
+      resolve({ mode: 'browser', outcome, qrUrl, localPairingUrl: srvUrl });
+    };
+
+    let srvUrl = '';
+    const srv = http.createServer(async (req, res) => {
+      try {
+        const u = new URL(req.url || '/', 'http://127.0.0.1');
+        if (u.pathname === `${routePrefix}/state` && req.method === 'GET') {
+          const st = await fetchCliPcState();
+          if (st.pendingPair && st.pendingPair.phoneId) {
+            observedPendingPhoneId = String(st.pendingPair.phoneId);
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify(st));
+          if (!st.pendingPair && isObservedPhoneApproved(st)) {
+            setTimeout(() => finishAndClose('approved_external'), 400);
+          } else if (st.reachable && !st.pendingPair && observedPendingPhoneId) {
+            observedPendingPhoneId = '';
+          }
+          return;
+        }
+        if (u.pathname === `${routePrefix}/decide` && req.method === 'POST') {
+          let raw = '';
+          req.on('data', (ch) => { if (raw.length < 4096) raw += ch.toString('utf8'); });
+          req.on('end', async () => {
+            try {
+              let body = {};
+              try { body = JSON.parse(raw || '{}'); } catch (_) {}
+              const approve = body.decision !== 'reject';
+              const bgWatcher = body.bgWatcher !== undefined ? Boolean(body.bgWatcher) : true;
+              const dRes = await applyCliDecision(body.phoneId, approve, bgWatcher);
+              res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+              res.end(JSON.stringify({ ok: dRes.ok, status: dRes.ok ? (approve ? 'approved' : 'rejected') : 'failed' }));
+              if (dRes.ok) {
+                setTimeout(() => finishAndClose(approve ? 'approved' : 'rejected'), 250);
+              }
+            } catch (_) {
+              if (!res.headersSent) {
+                res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
+              }
+              try { res.end(JSON.stringify({ ok: false, status: 'failed' })); } catch (_2) {}
+            }
+          });
+          return;
+        }
+        if (u.pathname !== routePrefix) {
+          res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+          res.end('Not found');
+          return;
+        }
+        const html = `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Agent Remote \u2014 Pair Phone (QR)</title>
+<style>
+  body { margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center; background:#141926; color:#f1f5f9; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; padding:20px; }
+  .card { max-width:420px; width:100%; background:#1b2234; border:1px solid #2c3854; border-radius:16px; padding:24px; text-align:center; box-shadow:0 20px 50px rgba(0,0,0,.45); }
+  .brand { font-size:12px; letter-spacing:.06em; text-transform:uppercase; color:#D4A853; font-weight:600; margin-bottom:6px; }
+  h1 { font-size:20px; margin:0 0 8px; }
+  p { font-size:13.5px; color:#cbd5e1; line-height:1.45; margin:0 0 16px; }
+  .qr-box { display:inline-block; background:#fff; padding:10px; border-radius:14px; margin-bottom:12px; }
+  .copy-row { margin:0 0 10px; }
+  .bg-consent { display:flex; align-items:flex-start; gap:8px; text-align:left; font-size:12.5px; color:#cbd5e1; background:#141a29; border:1px solid #2c3854; border-radius:10px; padding:10px 12px; margin:10px 0 6px; cursor:pointer; }
+  .bg-consent input { margin-top:2px; accent-color:#34d399; }
+  .btn-copy { background:#232d45; color:#f1f5f9; border:1px solid #3b4b6e; border-radius:9px; padding:9px 16px; font-size:13px; font-weight:600; }
+  .pending { background:#232d45; border:1px solid #D4A853; border-radius:12px; padding:14px; margin-top:10px; display:none; }
+  .btns { display:flex; gap:10px; justify-content:center; margin-top:10px; }
+  button { cursor:pointer; border:0; border-radius:9px; padding:10px 18px; font-size:14px; font-weight:600; }
+  .btn-ok { background:#34d399; color:#0f172a; }
+  .btn-no { background:#334155; color:#e2e8f0; }
+  .status-note { color:#f59e0b; font-size:13px; font-weight:500; display:none; margin-top:10px; }
+  .done { color:#34d399; font-weight:600; font-size:15px; display:none; margin-top:12px; }
+  .foot { margin-top:14px; font-size:12px; color:#94a3b8; }
+</style>
+</head>
+<body>
+  <div class="card">
+    <div class="brand">PrySky Labs \u00B7 Zero-Knowledge E2EE</div>
+    <h1>Connect Phone (15s QR)</h1>
+    <p>Open your phone Camera app and scan this QR code for workstation <b>${escapeCliHtml(pcLabel)}</b>. Opens instantly in your phone browser \u2014 then click Approve here.</p>
+    <div class="qr-box" id="qr-wrap">${svgMarkup}</div>
+    <div class="copy-row" id="copy-wrap">
+      <button class="btn-copy" id="btn-copy-pair-link" type="button">Copy Pairing Link</button>
+    </div>
+    <label class="bg-consent" for="chk-bg-watcher">
+      <input type="checkbox" id="chk-bg-watcher" ${initBgChecked ? 'checked' : ''}>
+      <span>Receive phone commands in the background when the editor is closed (keeps PC awake on AC power)</span>
+    </label>
+    <div class="pending" id="pending-box">
+      <div id="pending-label" style="font-size:14px;font-weight:600;"></div>
+      <div class="btns">
+        <button class="btn-ok" id="btn-approve">Approve</button>
+        <button class="btn-no" id="btn-reject">Reject</button>
+      </div>
+    </div>
+    <div class="status-note" id="status-note"></div>
+    <div class="done" id="done-box">Phone approved and end-to-end encrypted! You can close this tab.</div>
+    <div class="foot">AES-256-GCM key stays strictly on your devices \u00B7 Valid for 10 min</div>
+  </div>
+<script>
+  let currentPhoneId = '';
+  const base = ${JSON.stringify(routePrefix)};
+  const pairLink = ${JSON.stringify(String(qrUrl || ''))};
+  const copyBtn = document.getElementById('btn-copy-pair-link');
+  if (copyBtn) {
+    copyBtn.onclick = async () => {
+      let copied = false;
+      try {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          await navigator.clipboard.writeText(pairLink);
+          copied = true;
+        }
+      } catch (_) {}
+      if (!copied) {
+        try {
+          const ta = document.createElement('textarea');
+          ta.value = pairLink;
+          ta.style.position = 'fixed';
+          ta.style.opacity = '0';
+          document.body.appendChild(ta);
+          ta.select();
+          document.execCommand('copy');
+          document.body.removeChild(ta);
+          copied = true;
+        } catch (_) {}
+      }
+      if (copied) {
+        copyBtn.textContent = 'Copied!';
+        setTimeout(() => { copyBtn.textContent = 'Copy Pairing Link'; }, 1800);
+      }
+    };
+  }
+  async function poll() {
+    try {
+      const r = await fetch(base + '/state');
+      const st = await r.json();
+      if (st.pendingPair && st.pendingPair.phoneId) {
+        currentPhoneId = st.pendingPair.phoneId;
+        document.getElementById('status-note').style.display = 'none';
+        document.getElementById('pending-label').textContent = 'New phone request: ' + (st.pendingPair.userLabel || 'Mobile Device');
+        document.getElementById('pending-box').style.display = 'block';
+      } else if (currentPhoneId) {
+        const approvedNow = Array.isArray(st.phones) && st.phones.some((p) => p && p.phoneId === currentPhoneId);
+        if (approvedNow) {
+          document.getElementById('status-note').style.display = 'none';
+          document.getElementById('pending-box').style.display = 'none';
+          document.getElementById('qr-wrap').style.display = 'none';
+          const doneEl = document.getElementById('done-box');
+          doneEl.style.color = '#34d399';
+          doneEl.textContent = 'Phone approved and end-to-end encrypted! You can close this tab.';
+          doneEl.style.display = 'block';
+          return;
+        }
+        if (st.reachable) {
+          currentPhoneId = '';
+          document.getElementById('pending-box').style.display = 'none';
+          const noteEl = document.getElementById('status-note');
+          noteEl.textContent = 'Previous request was declined or expired \u2014 scan QR again.';
+          noteEl.style.display = 'block';
+        }
+      }
+    } catch (_) {}
+    setTimeout(poll, 1500);
+  }
+  async function decide(d) {
+    if (!currentPhoneId) return;
+    const chkEl = document.getElementById('chk-bg-watcher');
+    const bgWatcher = chkEl ? Boolean(chkEl.checked) : true;
+    let resp = null;
+    let decOut = null;
+    try {
+      resp = await fetch(base + '/decide', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ phoneId: currentPhoneId, decision: d, bgWatcher })
+      });
+      decOut = await resp.json().catch(() => null);
+    } catch (_) {}
+    const noteEl = document.getElementById('status-note');
+    if (!resp || !resp.ok || !decOut || decOut.ok !== true) {
+      noteEl.textContent = 'Action failed or QR session expired \u2014 run --pair again.';
+      noteEl.style.display = 'block';
+      return;
+    }
+    noteEl.style.display = 'none';
+    if (d === 'approve') {
+      document.getElementById('pending-box').style.display = 'none';
+      document.getElementById('qr-wrap').style.display = 'none';
+      const doneEl = document.getElementById('done-box');
+      doneEl.style.color = '#34d399';
+      doneEl.textContent = 'Phone approved and end-to-end encrypted! You can close this tab.';
+      doneEl.style.display = 'block';
+    } else {
+      currentPhoneId = '';
+      const doneEl = document.getElementById('done-box');
+      doneEl.style.color = '#94a3b8';
+      doneEl.textContent = 'Pairing request declined.';
+      document.getElementById('pending-box').style.display = 'none';
+      doneEl.style.display = 'block';
+    }
+  }
+  document.getElementById('btn-approve').onclick = () => decide('approve');
+  document.getElementById('btn-reject').onclick = () => decide('reject');
+  poll();
+</script>
+</body>
+</html>`;
+        res.writeHead(200, {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Cache-Control': 'no-store',
+          'Content-Security-Policy': "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data:;"
+        });
+        res.end(html);
+      } catch (_) {
+        if (!res.headersSent) {
+          res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
+        }
+        try { res.end('Bad request'); } catch (_2) {}
+      }
+    });
+
+    srv.on('error', reject);
+    srv.listen(0, '127.0.0.1', () => {
+      const port = srv.address().port;
+      srvUrl = `http://127.0.0.1:${port}${routePrefix}`;
+      if (printUrl) {
+        process.stdout.write(`Pairing link: ${qrUrl}\n`);
+      }
+      process.stdout.write(`Local QR & approval card: ${srvUrl}\n`);
+      if (!noBrowser) openDesktopPairUrl(srvUrl);
+      if (noWait) {
+        finishAndClose('no_wait');
+        return;
+      }
+      closeTimer = setTimeout(() => finishAndClose('timeout'), pairTtlMs);
+      bgPollTimer = setInterval(async () => {
+        if (settled) return;
+        const st = await fetchCliPcState();
+        if (st.pendingPair && st.pendingPair.phoneId) {
+          observedPendingPhoneId = String(st.pendingPair.phoneId);
+        } else if (isObservedPhoneApproved(st)) {
+          finishAndClose('approved_external');
+        } else if (st.reachable && observedPendingPhoneId) {
+          observedPendingPhoneId = '';
+        }
+      }, 2500);
+      if (bgPollTimer.unref) bgPollTimer.unref();
+    });
+  });
+}
+
 async function main(mainOpts = {}) {
   const capturePreTool = Boolean(mainOpts && mainOpts.capturePreToolOutcome === true);
+  if (!capturePreTool && process.argv.slice(2).includes('--pair')) {
+    try {
+      await runCliPairMode(process.argv.slice(2));
+    } catch (err) {
+      process.stderr.write(`Agent Remote pairing error: ${(err && err.message) || String(err)}\n`);
+      process.exitCode = 1;
+    }
+    return;
+  }
   if (!capturePreTool && process.argv[2] === 'pc-start') {
     await runPcStartMode();
     return;
@@ -2985,7 +3809,10 @@ async function main(mainOpts = {}) {
     const ideName = resolveIdeDisplayName(platform, input);
 
     const deskChimeEnabled = !isPreTool && isDeskChimeEnabled(cfg);
-    const noGuiOrMock = Boolean(process.env.ART_MOCK_IDLE_JSON || process.env.ART_NO_GUI === '1');
+    const noGuiOrMock = Boolean(
+      process.env.ART_NO_GUI === '1' ||
+      (process.env.ART_MOCK_IDLE_JSON && process.env.ART_ALLOW_CHIME_COUNT_UNDER_MOCK !== '1')
+    );
     const hasGraphicalSession = hasLocalGraphicalSession();
     const baseChimeFacts = {
       platform,
@@ -3115,8 +3942,13 @@ async function main(mainOpts = {}) {
     const triggerChimeIfEligible = (livePhoneWait) => {
       if (isPreTool) return;
       const facts = Object.assign({}, baseChimeFacts, { livePhoneWait: Boolean(livePhoneWait) });
-      if (bridgeOfferPending && shouldCountDeskBridgeTurn(facts)) {
-        incrementDeskChimeCounter();
+      if (shouldCountDeskBridgeTurn(facts)) {
+        const stepNow = resolveNowMs();
+        if (bridgeOfferPending) {
+          incrementDeskChimeCounter(getConfigDir(), stepNow);
+        } else {
+          recordStepAlertDeskChime(getConfigDir(), stepNow);
+        }
       }
       if (shouldDeskChime(facts)) {
         spawnDeskChimeDetached(projectName, topic);
@@ -3886,7 +4718,13 @@ module.exports = {
   isAnyIdeWindowFocused,
   readDeskChimeCounter,
   incrementDeskChimeCounter,
+  recordStepAlertDeskChime,
   recordAudibleDeskChime,
+  formatHookReactivationText,
+  buildInlineQrMatrix,
+  renderInlineQrSvg,
+  renderInlineQrUnicode,
+  runCliPairMode,
   launchWinDeskChimeScript,
   spawnDeskChimeDetached,
   sampleDesktopIdleOnce,

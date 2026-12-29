@@ -2,6 +2,10 @@
 
 All notable updates to the open-source **Agent Remote — Coding from Phone** client bridge by **[PrySky Labs](https://prysky.com)** are documented here.
 
+## [2.1.2] — 2026-12-29
+- Added **Built-In `--pair [--print-url]` Pairing** directly inside the local bridge script (10-minute local confirmation card by default, or interactive terminal confirmation with `--print-url`, with automatic browser card fallback in non-interactive agent shells).
+- Improved **Calm 10-Minute QR Sessions** and bounded gentle pairing reminders across desktop and terminal coding environments.
+
 ## [2.1.1] — 2026-12-28
 - Added **Encrypted Localhost Screen Preview**: tap the `localhost:<port>` chip on any active dev-server step card to capture and inspect an end-to-end encrypted mobile or desktop screen preview on your phone without opening public internet tunnels.
 - Added **Browser Console & Network Error Capture + Voice Fix**: view live `console.error`, uncaught page exceptions, and `5xx` responses alongside the screen preview, zoom full-screen, and tap **Dictate fix for screen** to attach the exact route and error context to your voice reply.

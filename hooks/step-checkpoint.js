@@ -24,8 +24,8 @@ const http = require('http');
 const https = require('https');
 const { spawn, spawnSync } = require('child_process');
 
-const HOOK_VERSION = '2.1.1';
-const HOOK_BUILD = 2101;
+const HOOK_VERSION = '2.1.2';
+const HOOK_BUILD = 2102;
 
 const DEFAULT_STALL_TIMEOUT_MS = 120000;
 const DEFAULT_DIFF_CAP_BYTES = 49152;

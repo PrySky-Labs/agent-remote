@@ -9,8 +9,8 @@ const crypto = require('crypto');
 const { spawn, execFile } = require('child_process');
 const { StringDecoder } = require('string_decoder');
 
-const HOOK_VERSION = '2.1.1';
-const HOOK_BUILD = 2101;
+const HOOK_VERSION = '2.1.2';
+const HOOK_BUILD = 2102;
 const IS_WIN = process.platform === 'win32';
 
 let stepCheckpoint = null;

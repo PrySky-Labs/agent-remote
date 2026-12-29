@@ -37,8 +37,8 @@ const https = require('https');
 const crypto = require('crypto');
 const { spawn, execFileSync } = require('child_process');
 
-const HOOK_VERSION = '2.1.1';
-const HOOK_BUILD = 2101;
+const HOOK_VERSION = '2.1.2';
+const HOOK_BUILD = 2102;
 
 const DEFAULT_RELAY_URL = 'https://remote.prysky.com';
 const DEV_PORTS_TTL_MS = 10 * 60 * 1000;
@@ -98,10 +98,16 @@ for (const cand of ['./e2ee', '../lib/e2ee', '../shared/e2ee']) {
   } catch (_) {}
 }
 
+let stepCheckpointCached = undefined;
 function loadStepCheckpointLazy() {
+  if (stepCheckpointCached !== undefined) return stepCheckpointCached;
   for (const cand of ['./step-checkpoint', '../hooks/step-checkpoint']) {
-    try { return require(cand); } catch (_) {}
+    try {
+      stepCheckpointCached = require(cand);
+      return stepCheckpointCached;
+    } catch (_) {}
   }
+  stepCheckpointCached = null;
   return null;
 }
 
@@ -134,7 +140,6 @@ function isPidAliveLocal(pid) {
 
 function readJsonSafe(filePath) {
   try {
-    if (!fs.existsSync(filePath)) return null;
     const raw = fs.readFileSync(filePath, 'utf8').trim();
     return raw ? JSON.parse(raw) : null;
   } catch (_) {
@@ -225,10 +230,20 @@ function acquireLockCompat(lockPath, opts = {}) {
   }
 }
 
+const canonWsMemo = new Map();
 function resolveCanonicalWorkspaceLocal(wsPath) {
+  const key = String(wsPath || '').trim();
+  if (key && canonWsMemo.has(key)) return canonWsMemo.get(key);
+  const remember = (val) => {
+    if (key && val) {
+      if (canonWsMemo.size >= 32) canonWsMemo.clear();
+      canonWsMemo.set(key, val);
+    }
+    return val;
+  };
   const sc = loadStepCheckpointLazy();
   if (sc && typeof sc.resolveCanonicalWorkspace === 'function') {
-    return sc.resolveCanonicalWorkspace(wsPath);
+    return remember(sc.resolveCanonicalWorkspace(wsPath));
   }
   const raw = String(wsPath || '').trim();
   if (!raw || /^\\\\/.test(raw) || /^\/\//.test(raw) || /^[a-z][a-z0-9+.-]*:\/\//i.test(raw)) {
